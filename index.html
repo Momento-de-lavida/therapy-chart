@@ -1183,7 +1183,7 @@
 
     const SHIN_HAYUL_INITIAL_EVAL = {
       evalDate: '2026-01-10',
-      ageAtEval: '만 6세 10개월',
+      ageAtEval: '만 10세 2개월',
       evaluator: '최일란 언어재활사',
       selectedTools: ['selsi', 'pragmatics'],
       selsi: {
@@ -1219,22 +1219,22 @@
 
     function buildDefaultChildrenData() {
       const defaults = [
-        ['2026-001', '김현진', '남', '2020-04-12', '자폐성장애', '심한 장애', '010-2101-1001'],
-        ['2026-002', '신윤아', '여', '2021-02-18', '언어발달지연', '미등록', '010-2101-1002'],
-        ['2026-003', '김진율', '남', '2022-05-09', '발달지연', '미등록', '010-2101-1003'],
-        ['2026-004', '문소은', '여', '2019-11-22', '지적장애', '경한 장애', '010-2101-1004'],
-        ['2026-005', '최준서', '남', '2020-08-14', '자폐성장애', '심한 장애', '010-2101-1005'],
-        ['2019-096', '신하율', '여', '2019-03-04', '지적장애', '경한 장애', '010-2101-1006'],
-        ['2026-007', '박권영', '남', '2021-09-27', '언어발달지연', '미등록', '010-2101-1007'],
-        ['2026-008', '전예성', '여', '2020-12-03', '발달지연', '미등록', '010-2101-1008'],
-        ['2026-009', '김연', '여', '2022-01-19', '언어발달지연', '미등록', '010-2101-1009'],
-        ['2026-010', '김시원', '남', '2021-06-11', '자폐성장애', '심한 장애', '010-2101-1010'],
-        ['2026-011', '김채민', '여', '2020-10-25', '지적장애', '경한 장애', '010-2101-1011'],
-        ['2026-012', '이다니엘', '남', '2019-07-08', '자폐성장애', '심한 장애', '010-2101-1012'],
-        ['2026-013', '나인우', '남', '2021-04-30', '언어발달지연', '미등록', '010-2101-1013'],
-        ['2026-014', '최민호', '남', '2020-02-15', '지적장애', '경한 장애', '010-2101-1014'],
-        ['2026-015', '강민제', '남', '2022-03-21', '발달지연', '미등록', '010-2101-1015'],
-        ['2026-016', '원진영', '여', '2021-11-05', '언어발달지연', '미등록', '010-2101-1016'],
+        ['2026-001', '김현진', '남', '2014-04-21', '자폐성장애', '심한 장애', '010-2101-1001'],
+        ['2026-002', '신윤아', '여', '2012-10-28', '자폐성장애', '심한 장애', '010-2101-1002'],
+        ['2026-003', '김진율', '남', '2013-09-23', '지적장애', '심한 장애', '010-2101-1003'],
+        ['2026-004', '문소은', '여', '2022-07-04', '언어발달지연', '미등록', '010-2101-1004'],
+        ['2026-005', '최준서', '남', '2020-01-18', '지적장애', '심한 장애', '010-2101-1005'],
+        ['2019-096', '신하율', '여', '2015-10-13', '자폐성장애', '심한 장애', '010-2101-1006'],
+        ['2026-007', '박권영', '남', '2015-06-26', '지적장애', '심한 장애', '010-2101-1007'],
+        ['2026-008', '전예성', '여', '2016-01-26', '자폐성장애', '심한 장애', '010-2101-1008'],
+        ['2026-009', '김연', '여', '2022-05-21', '자폐성장애', '미등록', '010-2101-1009'],
+        ['2026-010', '김시원', '남', '2015-03-30', '자폐성장애', '심한 장애', '010-2101-1010'],
+        ['2026-011', '김채민', '여', '2015-09-21', '자폐성장애', '심한 장애', '010-2101-1011'],
+        ['2026-012', '이다니엘', '남', '2015-02-03', '자폐성장애', '심한 장애', '010-2101-1012'],
+        ['2026-013', '나인우', '남', '2023-05-31', '윌리엄스증후군', '미등록', '010-2101-1013'],
+        ['2026-014', '최민호', '남', '2022-04-15', '자폐성장애', '미등록', '010-2101-1014'],
+        ['2026-015', '강민제', '남', '2016-06-18', '자폐성장애', '심한 장애', '010-2101-1015'],
+        ['2026-016', '원진영', '여', '2017-01-17', '자폐성장애', '심한 장애', '010-2101-1016'],
       ];
       const list = defaults.map(([regNumber, name, gender, dob, disabilityType, severity, phone], idx) => ({
         id: 'child-' + (idx + 1),
@@ -1921,16 +1921,46 @@
       ];
       const stageKey = appState.activeEvalStage || 'mid1';
       const evals = child.evaluations || {};
+
+      // 직전 평가(6개월 전) 매핑: mid1 -> initialEval, mid2 -> mid1, mid3 -> mid2, final -> mid3(또는 가장 최근 평가)
+      let prevStageLabel = '초기평가 (6개월 전)';
+      let prevEval = child.initialEval || null;
+      if (stageKey === 'mid2' && evals.mid1) {
+        prevStageLabel = '1차 중간평가 (6개월 전)';
+        prevEval = evals.mid1;
+      } else if (stageKey === 'mid3') {
+        if (evals.mid2) {
+          prevStageLabel = '2차 중간평가 (6개월 전)';
+          prevEval = evals.mid2;
+        } else if (evals.mid1) {
+          prevStageLabel = '1차 중간평가';
+          prevEval = evals.mid1;
+        }
+      } else if (stageKey === 'final') {
+        if (evals.mid3) {
+          prevStageLabel = '3차 중간평가 (6개월 전)';
+          prevEval = evals.mid3;
+        } else if (evals.mid2) {
+          prevStageLabel = '2차 중간평가';
+          prevEval = evals.mid2;
+        } else if (evals.mid1) {
+          prevStageLabel = '1차 중간평가';
+          prevEval = evals.mid1;
+        }
+      }
+
       const curEval = evals[stageKey] || {
-        selectedTools: getEnabledToolsList(child.initialEval),
+        selectedTools: getEnabledToolsList(prevEval || child.initialEval),
       };
+
+      const comparisonChartHtml = renderEvaluationComparisonChartHtml(prevStageLabel, prevEval, curEval);
 
       return `
         <div class="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-5">
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
               <h3 class="text-base font-extrabold text-slate-900">${escapeHtml(child.name)} · 중간 · 종결 평가</h3>
-              <p class="text-xs text-slate-500 mt-0.5">평가 차수별로 실시한 검사 도구를 선택해 기록하고 이전 평가와 비교합니다.</p>
+              <p class="text-xs text-slate-500 mt-0.5">평가 차수별로 실시한 검사 도구를 기록하고 6개월 전 직전 평가와 그래프로 비교합니다.</p>
             </div>
             <button type="button" onclick="saveStageEvalForm('${child.id}', '${stageKey}')" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-2xs cursor-pointer">평가 기록 저장</button>
           </div>
@@ -1945,6 +1975,8 @@
               .join('')}
           </div>
 
+          ${comparisonChartHtml}
+
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div>
               <label class="block font-bold text-slate-700 mb-1">평가일</label>
@@ -1956,7 +1988,7 @@
             </div>
           </div>
 
-          ${renderAllAssessmentSectionsHtml('stage', curEval, child.initialEval?.pragmatics || null)}
+          ${renderAllAssessmentSectionsHtml('stage', curEval, prevEval?.pragmatics || null)}
 
           <div class="space-y-1.5 text-xs">
             <label class="block font-bold text-slate-700">진전도 요약 및 향후 치료 방향</label>
@@ -1964,6 +1996,216 @@
           </div>
         </div>
       `;
+    }
+
+    function parseNumericScore(val) {
+      if (val === null || val === undefined) return null;
+      const m = String(val).match(/-?\d+(\.\d+)?/);
+      return m ? parseFloat(m[0]) : null;
+    }
+
+    function renderEvaluationComparisonChartHtml(prevLabel, prevEval, curEval) {
+      if (!prevEval) {
+        return `
+          <div class="p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs text-slate-500">
+            비교할 직전 평가(초기 평가서) 기록이 아직 없습니다. 초기 평가서를 먼저 입력하면 6개월 전 대비 비교 그래프가 자동으로 생성됩니다.
+          </div>
+        `;
+      }
+
+      const metrics = [];
+
+      // 1) SELSI 비교
+      if (prevEval.selsi || curEval.selsi) {
+        const p = prevEval.selsi || {};
+        const c = curEval.selsi || {};
+        [
+          { label: 'SELSI 수용언어 (원점수)', prev: parseNumericScore(p.receptiveRaw), cur: parseNumericScore(c.receptiveRaw), max: 56, unit: '점' },
+          { label: 'SELSI 표현언어 (원점수)', prev: parseNumericScore(p.expressiveRaw), cur: parseNumericScore(c.expressiveRaw), max: 56, unit: '점' },
+          { label: 'SELSI 통합언어 (원점수)', prev: parseNumericScore(p.totalRaw), cur: parseNumericScore(c.totalRaw), max: 112, unit: '점' },
+        ].forEach((m) => {
+          if (m.prev !== null || m.cur !== null) metrics.push(m);
+        });
+      }
+
+      // 2) PRES 비교
+      if (prevEval.pres || curEval.pres) {
+        const p = prevEval.pres || {};
+        const c = curEval.pres || {};
+        [
+          { label: 'PRES 수용언어 (획득점수)', prev: parseNumericScore(p.recScore), cur: parseNumericScore(c.recScore), max: 70, unit: '점' },
+          { label: 'PRES 표현언어 (획득점수)', prev: parseNumericScore(p.expScore), cur: parseNumericScore(c.expScore), max: 70, unit: '점' },
+        ].forEach((m) => {
+          if (m.prev !== null || m.cur !== null) metrics.push(m);
+        });
+      }
+
+      // 3) LSSC 비교
+      if (prevEval.lssc || curEval.lssc) {
+        const p = prevEval.lssc || {};
+        const c = curEval.lssc || {};
+        [
+          { label: 'LSSC 전체언어지수', prev: parseNumericScore(p.totIndex), cur: parseNumericScore(c.totIndex), max: 140, unit: '' },
+          { label: 'LSSC 수용언어지수', prev: parseNumericScore(p.recIndex), cur: parseNumericScore(c.recIndex), max: 140, unit: '' },
+          { label: 'LSSC 표현언어지수', prev: parseNumericScore(p.expIndex), cur: parseNumericScore(c.expIndex), max: 140, unit: '' },
+        ].forEach((m) => {
+          if (m.prev !== null || m.cur !== null) metrics.push(m);
+        });
+      }
+
+      // 4) REVT 비교
+      if (prevEval.revt || curEval.revt) {
+        const p = prevEval.revt || {};
+        const c = curEval.revt || {};
+        [
+          { label: 'REVT 수용어휘 (원점수)', prev: parseNumericScore(p.recRaw), cur: parseNumericScore(c.recRaw), max: 185, unit: '점' },
+          { label: 'REVT 표현어휘 (원점수)', prev: parseNumericScore(p.expRaw), cur: parseNumericScore(c.expRaw), max: 185, unit: '점' },
+        ].forEach((m) => {
+          if (m.prev !== null || m.cur !== null) metrics.push(m);
+        });
+      }
+
+      // 5) KOSECT 비교
+      if (prevEval.kosect || curEval.kosect) {
+        const p = prevEval.kosect || {};
+        const c = curEval.kosect || {};
+        const prevVal = parseNumericScore(p.rawScore);
+        const curVal = parseNumericScore(c.rawScore);
+        if (prevVal !== null || curVal !== null) {
+          metrics.push({ label: 'KOSECT 구문의미이해력 (원점수)', prev: prevVal, cur: curVal, max: 50, unit: '점' });
+        }
+      }
+
+      // 6) TOPS 비교
+      if (prevEval.tops || curEval.tops) {
+        const p = prevEval.tops || {};
+        const c = curEval.tops || {};
+        const prevVal = parseNumericScore(p.totRaw);
+        const curVal = parseNumericScore(c.totRaw);
+        if (prevVal !== null || curVal !== null) {
+          metrics.push({ label: 'TOPS 언어문제해결력 (총점)', prev: prevVal, cur: curVal, max: 50, unit: '점' });
+        }
+      }
+
+      // 7) Pragmatics 25항목 (+) 개수 비교
+      const prevPragCount = prevEval.pragmatics && Object.keys(prevEval.pragmatics).length > 0
+        ? Object.values(prevEval.pragmatics).filter((v) => v === '+').length
+        : null;
+      const curPragCount = curEval.pragmatics && Object.keys(curEval.pragmatics).length > 0
+        ? Object.values(curEval.pragmatics).filter((v) => v === '+').length
+        : null;
+      if (prevPragCount !== null || curPragCount !== null) {
+        metrics.push({ label: '기능적 언어행동 Pragmatics (+ 수행 항목 수)', prev: prevPragCount, cur: curPragCount, max: 25, unit: '개' });
+      }
+
+      // Fey (1986) 유형 변화 배지
+      const prevFey = prevEval.fey?.typeLabel || null;
+      const curFey = curEval.fey?.typeLabel || null;
+
+      if (metrics.length === 0 && !prevFey && !curFey) {
+        return `
+          <div class="p-4 rounded-xl bg-indigo-50/60 border border-indigo-200/80 text-xs text-indigo-900">
+            직전 평가(<strong>${escapeHtml(prevLabel)}</strong>${prevEval.evalDate ? ` · ${escapeHtml(prevEval.evalDate)}` : ''})와 비교하려면 아래 검사 점수를 입력한 뒤 <strong>[평가 기록 저장]</strong>을 눌러주세요.
+          </div>
+        `;
+      }
+
+      return `
+        <div class="rounded-2xl border border-indigo-200/90 bg-gradient-to-br from-indigo-50/70 via-white to-teal-50/50 p-4 sm:p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-extrabold text-indigo-950 flex items-center gap-1.5">
+                <span>📊 6개월 전 직전 평가 대비 진전도 비교 그래프</span>
+              </div>
+              <div class="text-[11px] text-slate-500 mt-0.5">
+                기준: <strong>${escapeHtml(prevLabel)}</strong> (${escapeHtml(prevEval.evalDate || '날짜 미기재')}) → 현재 평가 (${escapeHtml(curEval.evalDate || '작성중')})
+              </div>
+            </div>
+            <div class="flex items-center gap-3 text-[11px] font-bold">
+              <span class="inline-flex items-center gap-1.5 text-slate-600"><span class="w-2.5 h-2.5 rounded-xs bg-slate-400 inline-block"></span>직전 평가</span>
+              <span class="inline-flex items-center gap-1.5 text-brand-700"><span class="w-2.5 h-2.5 rounded-xs bg-brand-600 inline-block"></span>현재 평가</span>
+            </div>
+          </div>
+
+          ${
+            prevFey || curFey
+              ? `<div class="p-2.5 rounded-xl bg-white border border-indigo-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span class="font-bold text-slate-700">Fey (1986) 의사소통 유형 변화</span>
+                  <span class="font-extrabold text-indigo-800">${escapeHtml(prevFey || '미입력')} → ${escapeHtml(curFey || '미입력')}</span>
+                </div>`
+              : ''
+          }
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            ${metrics
+              .map((m) => {
+                const pVal = m.prev !== null ? m.prev : 0;
+                const cVal = m.cur !== null ? m.cur : 0;
+                const scaleMax = Math.max(m.max || 100, pVal, cVal, 1);
+                const pPct = Math.min(100, Math.round((pVal / scaleMax) * 100));
+                const cPct = Math.min(100, Math.round((cVal / scaleMax) * 100));
+                const diff = m.prev !== null && m.cur !== null ? Number((m.cur - m.prev).toFixed(1)) : null;
+                const diffBadge =
+                  diff === null
+                    ? '<span class="text-[11px] font-semibold text-slate-400">비교 대기</span>'
+                    : diff > 0
+                    ? `<span class="text-[11px] font-extrabold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">▲ +${diff}${m.unit}</span>`
+                    : diff < 0
+                    ? `<span class="text-[11px] font-extrabold text-rose-700 bg-rose-100 px-2 py-0.5 rounded-full">▼ ${diff}${m.unit}</span>`
+                    : `<span class="text-[11px] font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-full">유지 (0${m.unit})</span>`;
+
+                return `
+                  <div class="p-3 rounded-xl bg-white border border-slate-200/80 shadow-2xs space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-bold text-slate-800 truncate">${escapeHtml(m.label)}</span>
+                      ${diffBadge}
+                    </div>
+                    <div class="space-y-1.5 text-[11px]">
+                      <div class="flex items-center gap-2">
+                        <span class="w-12 text-slate-500 font-semibold shrink-0">직전</span>
+                        <div class="flex-1 h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                          <div class="h-full bg-slate-400 rounded-full transition-all" style="width: ${m.prev !== null ? pPct : 0}%"></div>
+                        </div>
+                        <span class="w-14 text-right font-bold text-slate-600 tabular-nums">${m.prev !== null ? `${m.prev}${m.unit}` : '-'}</span>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span class="w-12 text-brand-700 font-bold shrink-0">현재</span>
+                        <div class="flex-1 h-2.5 bg-brand-50 rounded-full overflow-hidden">
+                          <div class="h-full bg-brand-600 rounded-full transition-all" style="width: ${m.cur !== null ? cPct : 0}%"></div>
+                        </div>
+                        <span class="w-14 text-right font-extrabold text-brand-700 tabular-nums">${m.cur !== null ? `${m.cur}${m.unit}` : '-'}</span>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    async function saveStageEvalForm(childId, stageKey) {
+      const ch = appState.children.find((c) => c.id === childId);
+      if (!ch) return;
+      if (!ch.evaluations || typeof ch.evaluations !== 'object') ch.evaluations = {};
+      ch.evaluations[stageKey] = {
+        evalDate: document.getElementById('stage-eval-date')?.value || '',
+        evaluator: (document.getElementById('stage-eval-evaluator')?.value || '').trim(),
+        selectedTools: readSelectedToolsFromDom('stage'),
+        selsi: readSelsiFromDom('stage'),
+        pres: readPresFromDom('stage'),
+        lssc: readLsscFromDom('stage'),
+        revt: readRevtFromDom('stage'),
+        kosect: readKosectFromDom('stage'),
+        tops: readTopsFromDom('stage'),
+        fey: readFeyFromDom('stage'),
+        pragmatics: readPragmaticsFromDom('stage'),
+        summary: (document.getElementById('stage-eval-summary')?.value || '').trim(),
+      };
+      await saveUnifiedData();
+      renderWorkspace();
+      showToast(`${ch.name} 아동의 평가 기록이 저장되고 비교 그래프가 갱신되었습니다.`);
     }
 
     async function saveStageEvalForm(childId, stageKey) {
