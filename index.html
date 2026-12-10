@@ -1143,31 +1143,31 @@
     }
 
     const PRAGMATICS_ITEMS = [
-      { num: 1, text: '요구하기 (주도적)' },
-      { num: 2, text: '거부/거절하기' },
-      { num: 3, text: '인사하기' },
-      { num: 4, text: '주의 끌기' },
-      { num: 5, text: '정보 제공하기 (설명·보고)' },
-      { num: 6, text: '질문하기' },
-      { num: 7, text: '응답하기 (질문·호명·요구)' },
-      { num: 8, text: '확인/동의하기' },
-      { num: 9, text: '항의/불만 표현하기' },
-      { num: 10, text: '감정/상태 표현하기' },
-      { num: 11, text: '의견/선호 표현하기' },
-      { num: 12, text: '허락 구하기' },
-      { num: 13, text: '제안/권유하기' },
-      { num: 14, text: '약속/의도 표현하기' },
-      { num: 15, text: '농담/놀이적 발화' },
-      { num: 16, text: '화제 개시하기' },
-      { num: 17, text: '화제 유지하기' },
-      { num: 18, text: '화제 전환하기' },
-      { num: 19, text: '차례 주고받기' },
-      { num: 20, text: '명료화 요구하기 (이해 못함 표시)' },
-      { num: 21, text: '명료화 제공하기 (다시 말해주기)' },
-      { num: 22, text: '시선 맞춤/공동주의 동반' },
-      { num: 23, text: '제스처/보완수단 병행' },
-      { num: 24, text: '상황 맥락 적합성' },
-      { num: 25, text: '대화 상대 배려 및 반응성' },
+      { num: 1, category: '의사소통적인 기능', text: '인사하기' },
+      { num: 2, category: '의사소통적인 기능', text: '물건 요구하기' },
+      { num: 3, category: '의사소통적인 기능', text: '행동 요구하기' },
+      { num: 4, category: '의사소통적인 기능', text: '정보 요청하기' },
+      { num: 5, category: '의사소통적인 기능', text: '물건에 대한 견해표현' },
+      { num: 6, category: '의사소통적인 기능', text: '행동에 대한 견해표현' },
+      { num: 7, category: '의사소통적인 기능', text: '사건 진술하기' },
+      { num: 8, category: '의사소통적인 기능', text: '예상하기' },
+      { num: 9, category: '의사소통적인 기능', text: '부정하기' },
+      { num: 10, category: '의사소통적인 기능', text: '가정하기' },
+      { num: 11, category: '의사소통적인 기능', text: '선택하기' },
+      { num: 12, category: '의사소통적인 기능', text: '설명하기' },
+      { num: 13, category: '의사소통적인 기능', text: '끝맺기' },
+      { num: 14, category: '대화를 이끄는 능력', text: '대답하기' },
+      { num: 15, category: '대화를 이끄는 능력', text: '자발적으로 대화에 참여' },
+      { num: 16, category: '대화를 이끄는 능력', text: '말하는 사람에게 주목하기' },
+      { num: 17, category: '대화를 이끄는 능력', text: '대화 차례 지키기' },
+      { num: 18, category: '대화를 이끄는 능력', text: '알려주기' },
+      { num: 19, category: '대화를 이끄는 능력', text: '특정한 주제를 이해하기' },
+      { num: 20, category: '대화를 이끄는 능력', text: '주제 바꾸기' },
+      { num: 21, category: '대화를 이끄는 능력', text: '주제 유지하기' },
+      { num: 22, category: '대화를 이끄는 능력', text: '대화 내용 질문하기' },
+      { num: 23, category: '대화를 이끄는 능력', text: '질문에 설명하기' },
+      { num: 24, category: '대화를 이끄는 능력', text: '부연설명 요청하기' },
+      { num: 25, category: '대화를 이끄는 능력', text: '부연 설명하기' },
     ];
 
     const ASSESSMENT_TOOLS = [
@@ -2233,29 +2233,47 @@
 
     function renderPragmaticsGridHtml(prefix, pragObj, prevPragObj = null) {
       const p = pragObj || {};
+      const renderGroup = (categoryTitle, items) => `
+        <div class="space-y-1.5">
+          <div class="px-2.5 py-1.5 rounded-lg bg-slate-100 text-[11px] font-extrabold text-slate-700 flex items-center justify-between">
+            <span>${escapeHtml(categoryTitle)}</span>
+            <span class="text-slate-400 font-semibold">+ / -</span>
+          </div>
+          <div class="space-y-1.5">
+            ${items
+              .map((item) => {
+                const curVal = p[item.num] === '+' ? '+' : '-';
+                const prevVal = prevPragObj ? (prevPragObj[item.num] === '+' ? '+' : '-') : null;
+                const isPlus = curVal === '+';
+                return `
+                  <div class="p-2 rounded-lg border border-slate-200/80 flex items-center justify-between gap-2 text-xs bg-slate-50/40">
+                    <div class="min-w-0">
+                      <span class="font-bold text-slate-700">${item.num}. ${escapeHtml(item.text)}</span>
+                      ${prevVal ? `<span class="ml-1 text-[10px] text-slate-400">(이전 ${prevVal})</span>` : ''}
+                    </div>
+                    <button type="button" data-prag-prefix="${prefix}" data-prag-num="${item.num}" data-prag-val="${curVal}" onclick="togglePragItem(this)" class="w-7 h-7 rounded-lg font-extrabold text-xs shrink-0 cursor-pointer transition ${
+                      isPlus ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
+                    }">${curVal}</button>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+
+      const group1 = PRAGMATICS_ITEMS.filter((i) => i.num <= 13);
+      const group2 = PRAGMATICS_ITEMS.filter((i) => i.num >= 14);
+
       return `
         <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
           <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
             <span class="text-xs font-bold text-slate-800">기능적 언어행동 (Pragmatics · 25개 항목)</span>
             <span class="text-[11px] text-slate-500">클릭하여 + / - 전환</span>
           </div>
-          <div class="p-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
-            ${PRAGMATICS_ITEMS.map((item) => {
-              const curVal = p[item.num] === '+' ? '+' : '-';
-              const prevVal = prevPragObj ? (prevPragObj[item.num] === '+' ? '+' : '-') : null;
-              const isPlus = curVal === '+';
-              return `
-                <div class="p-2 rounded-lg border border-slate-200/80 flex items-center justify-between gap-2 text-xs bg-slate-50/40">
-                  <div class="min-w-0">
-                    <span class="font-bold text-slate-700">${item.num}. ${escapeHtml(item.text)}</span>
-                    ${prevVal ? `<span class="ml-1 text-[10px] text-slate-400">(이전 ${prevVal})</span>` : ''}
-                  </div>
-                  <button type="button" data-prag-prefix="${prefix}" data-prag-num="${item.num}" data-prag-val="${curVal}" onclick="togglePragItem(this)" class="w-7 h-7 rounded-lg font-extrabold text-xs shrink-0 cursor-pointer transition ${
-                    isPlus ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
-                  }">${curVal}</button>
-                </div>
-              `;
-            }).join('')}
+          <div class="p-3 grid grid-cols-1 md:grid-cols-2 gap-4">
+            ${renderGroup('의사소통적인 기능 (1~13번)', group1)}
+            ${renderGroup('대화를 이끄는 능력 (14~25번)', group2)}
           </div>
         </div>
       `;
