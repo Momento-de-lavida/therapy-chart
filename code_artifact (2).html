@@ -1,0 +1,2830 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>통합 치료차트 및 치료스케줄 관리 시스템</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Noto Sans KR"', 'Inter', 'system-ui', 'sans-serif'],
+          },
+          colors: {
+            brand: {
+              50: '#f0fdfa',
+              100: '#ccfbf1',
+              200: '#99f6e4',
+              500: '#14b8a6',
+              600: '#0d9488',
+              700: '#0f766e',
+              800: '#115e59',
+              900: '#134e4a',
+            },
+          },
+        },
+      },
+    };
+  </script>
+  <script>
+    // =========================================================================
+    // [PART 1] 통합 암호화 저장소 (Web Crypto AES-GCM 256-bit) & 모듈 전환
+    // =========================================================================
+    const UNIFIED_STORAGE_KEY = 'kidscare_unified_emr_schedule_enc_v1';
+    const SYNC_ROOM_STORAGE_KEY = 'kidscare_cloud_sync_room_id_v1';
+    const LEGACY_EMR_KEY = 'kidscare_therapy_charts_enc_v5';
+    const LEGACY_SCHEDULE_KEY = 'personal_therapy_schedule_v6_enddates';
+    const LEGACY_PLAINTEXT_KEYS = ['kidscare_therapy_charts_v4', 'kidscare_therapy_charts_v3', 'kidscare_therapy_charts_v2'];
+    const EMBEDDED_ENCRYPTED_SNAPSHOT = null;
+
+    let activeCryptoKey = null;
+    let activeCryptoSaltB64 = null;
+    let activePasswordVerifierB64 = null;
+    let activeSyncRoomId = (localStorage.getItem(SYNC_ROOM_STORAGE_KEY) || '').trim();
+    let currentModule = 'SCHEDULE'; // 'SCHEDULE' | 'EMR'
+
+    function sanitizeSyncRoomId(raw) {
+      return String(raw || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '');
+    }
+
+    function updateCloudSyncBadgeUI(stateText = null, isConnected = false) {
+      const dot = document.getElementById('cloudSyncDot');
+      const label = document.getElementById('cloudSyncLabel');
+      const detail = document.getElementById('cloud-sync-detail-status');
+      if (!dot || !label) return;
+      if (isConnected && activeSyncRoomId) {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+        label.textContent = stateText || `연동중 (${activeSyncRoomId})`;
+        if (detail) detail.textContent = `현재 상태: 클라우드 실시간 동기화 활성 (코드: ${activeSyncRoomId})`;
+      } else if (activeSyncRoomId) {
+        dot.className = 'w-2 h-2 rounded-full bg-amber-500';
+        label.textContent = stateText || `대기 (${activeSyncRoomId})`;
+        if (detail) detail.textContent = `현재 상태: 연동 코드(${activeSyncRoomId}) 설정됨 · 클라우드 연결 대기중`;
+      } else {
+        dot.className = 'w-2 h-2 rounded-full bg-slate-400';
+        label.textContent = '기기연동 설정';
+        if (detail) detail.textContent = '현재 상태: 로컬 단독 모드 (연동 코드 미설정)';
+      }
+    }
+
+    function getCloudSyncDocRef(roomId) {
+      const bridge = window.__cloudSyncBridge;
+      if (!bridge || !bridge.available || !bridge.user || !bridge.db || !roomId) return null;
+      return bridge.doc(bridge.db, 'artifacts', bridge.appId, 'public', 'data', 'kidscare_sync_rooms', roomId);
+    }
+
+    async function fetchCloudEnvelope(roomId) {
+      const bridge = window.__cloudSyncBridge;
+      const docRef = getCloudSyncDocRef(roomId);
+      if (!bridge || !docRef) return null;
+      try {
+        const snap = await bridge.getDoc(docRef);
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data && data.ciphertext && data.salt && data.iv) {
+            return data;
+          }
+        }
+      } catch (e) {
+        console.warn('Cloud fetch failed:', e);
+      }
+      return null;
+    }
+
+    async function pushEnvelopeToCloud(envelope) {
+      const bridge = window.__cloudSyncBridge;
+      const docRef = getCloudSyncDocRef(activeSyncRoomId);
+      if (!bridge || !docRef || !envelope) return;
+      try {
+        bridge.lastPushedUpdatedAt = envelope.updatedAt;
+        await bridge.setDoc(docRef, {
+          ...envelope,
+          roomId: activeSyncRoomId,
+        });
+        updateCloudSyncBadgeUI(`연동중 (${activeSyncRoomId})`, true);
+      } catch (e) {
+        console.warn('Cloud push failed:', e);
+        updateCloudSyncBadgeUI('연동 오류(로컬저장됨)', false);
+      }
+    }
+
+    function startCloudRealtimeListener() {
+      const bridge = window.__cloudSyncBridge;
+      if (!bridge) return;
+      if (typeof bridge.unsubscribe === 'function') {
+        bridge.unsubscribe();
+        bridge.unsubscribe = null;
+      }
+      if (!activeSyncRoomId || !activeCryptoKey) {
+        updateCloudSyncBadgeUI();
+        return;
+      }
+      const docRef = getCloudSyncDocRef(activeSyncRoomId);
+      if (!docRef) {
+        updateCloudSyncBadgeUI(`대기 (${activeSyncRoomId})`, false);
+        return;
+      }
+
+      updateCloudSyncBadgeUI(`연동중 (${activeSyncRoomId})`, true);
+      bridge.unsubscribe = bridge.onSnapshot(
+        docRef,
+        async (snap) => {
+          if (!snap.exists() || !activeCryptoKey) return;
+          const remoteEnv = snap.data();
+          if (!remoteEnv || !remoteEnv.ciphertext || !remoteEnv.salt || !remoteEnv.iv) return;
+          if (remoteEnv.updatedAt && remoteEnv.updatedAt === bridge.lastPushedUpdatedAt) return;
+
+          try {
+            const ivBuf = new Uint8Array(base64ToBuf(remoteEnv.iv));
+            const cipherBuf = base64ToBuf(remoteEnv.ciphertext);
+            const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBuf }, activeCryptoKey, cipherBuf);
+            const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+
+            localStorage.setItem(UNIFIED_STORAGE_KEY, JSON.stringify(remoteEnv));
+            if (parsed && typeof parsed === 'object') {
+              if (Array.isArray(parsed.children)) appState.children = parsed.children;
+              if (parsed.schedule) scheduleState = normalizeScheduleState(parsed.schedule);
+            }
+            bootstrapAfterUnlock();
+            updateCloudSyncBadgeUI(`연동중 (${activeSyncRoomId})`, true);
+            showToast('다른 기기에서 수정된 최신 데이터가 실시간 반영되었습니다.', 'info');
+          } catch (decryptErr) {
+            updateCloudSyncBadgeUI('비밀번호 불일치', false);
+          }
+        },
+        (err) => {
+          console.warn('Realtime sync listener error:', err);
+          updateCloudSyncBadgeUI('연동 일시중단', false);
+        }
+      );
+    }
+
+    window.onCloudBridgeReady = () => {
+      updateCloudSyncBadgeUI();
+      if (activeCryptoKey && activeSyncRoomId) {
+        startCloudRealtimeListener();
+      }
+    };
+
+    function openCloudSyncModal() {
+      const inp = document.getElementById('modal-sync-id-input');
+      const cfgInp = document.getElementById('modal-firebase-cfg-input');
+      if (inp) inp.value = activeSyncRoomId || '';
+      if (cfgInp) cfgInp.value = localStorage.getItem('kidscare_custom_firebase_config_v1') || '';
+      updateCloudSyncBadgeUI();
+      const m = document.getElementById('cloud-sync-modal');
+      if (m) {
+        m.classList.remove('hidden');
+        m.classList.add('flex');
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+      }
+    }
+
+    function closeCloudSyncModal() {
+      const m = document.getElementById('cloud-sync-modal');
+      if (m) {
+        m.classList.add('hidden');
+        m.classList.remove('flex');
+      }
+    }
+
+    async function handleSaveCloudSyncSettings(e) {
+      e.preventDefault();
+      const raw = document.getElementById('modal-sync-id-input')?.value || '';
+      const rawCfg = (document.getElementById('modal-firebase-cfg-input')?.value || '').trim();
+      const cleanId = sanitizeSyncRoomId(raw);
+      if (!cleanId) {
+        showToast('영문·숫자로 된 연동 코드를 입력해 주세요.', 'error');
+        return;
+      }
+
+      if (rawCfg) {
+        try {
+          localStorage.setItem('kidscare_custom_firebase_config_v1', rawCfg);
+          if (window.__cloudSyncBridge && typeof window.__cloudSyncBridge.initWithConfig === 'function') {
+            const ok = await window.__cloudSyncBridge.initWithConfig(rawCfg);
+            if (!ok) {
+              showToast('Firebase 설정 형식을 확인해 주세요.', 'error');
+              return;
+            }
+          }
+        } catch (cfgErr) {
+          showToast('Firebase 설정 연결에 실패했습니다. 복사한 값을 다시 확인해 주세요.', 'error');
+          return;
+        }
+      }
+
+      activeSyncRoomId = cleanId;
+      localStorage.setItem(SYNC_ROOM_STORAGE_KEY, cleanId);
+
+      const remoteEnv = await fetchCloudEnvelope(cleanId);
+      if (remoteEnv && activeCryptoKey) {
+        try {
+          const ivBuf = new Uint8Array(base64ToBuf(remoteEnv.iv));
+          const cipherBuf = base64ToBuf(remoteEnv.ciphertext);
+          const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBuf }, activeCryptoKey, cipherBuf);
+          const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+          localStorage.setItem(UNIFIED_STORAGE_KEY, JSON.stringify(remoteEnv));
+          if (Array.isArray(parsed.children)) appState.children = parsed.children;
+          if (parsed.schedule) scheduleState = normalizeScheduleState(parsed.schedule);
+          bootstrapAfterUnlock();
+          showToast(`연동 코드 '${cleanId}'의 기존 클라우드 데이터를 불러왔습니다.`);
+        } catch (err) {
+          await saveUnifiedData();
+          showToast(`연동 코드 '${cleanId}'로 현재 기기 데이터를 업로드했습니다.`);
+        }
+      } else {
+        await saveUnifiedData();
+        showToast(`연동 코드 '${cleanId}'가 설정되어 실시간 동기화를 시작합니다.`);
+      }
+
+      startCloudRealtimeListener();
+      closeCloudSyncModal();
+    }
+
+    function disconnectCloudSync() {
+      const bridge = window.__cloudSyncBridge;
+      if (bridge && typeof bridge.unsubscribe === 'function') {
+        bridge.unsubscribe();
+        bridge.unsubscribe = null;
+      }
+      activeSyncRoomId = '';
+      localStorage.removeItem(SYNC_ROOM_STORAGE_KEY);
+      updateCloudSyncBadgeUI();
+      closeCloudSyncModal();
+      showToast('클라우드 실시간 연동이 해제되었습니다.', 'info');
+    }
+
+    function bufToBase64(buffer) {
+      const bytes = new Uint8Array(buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.byteLength; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary);
+    }
+
+    function base64ToBuf(b64) {
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes.buffer;
+    }
+
+    async function deriveAesKeyAndVerifier(password, saltBuf) {
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: saltBuf, iterations: 120000, hash: 'SHA-256' },
+        baseKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+      const verifierBits = await crypto.subtle.deriveBits(
+        { name: 'PBKDF2', salt: saltBuf, iterations: 120000, hash: 'SHA-256' },
+        baseKey,
+        256
+      );
+      return { aesKey, verifierB64: bufToBase64(verifierBits) };
+    }
+
+    async function encryptUnifiedPayload(payloadObj, aesKey, saltB64, verifierB64) {
+      const enc = new TextEncoder();
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plaintext = enc.encode(JSON.stringify(payloadObj));
+      const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, plaintext);
+      return {
+        v: 1,
+        type: 'UNIFIED_EMR_SCHEDULE',
+        alg: 'AES-GCM-256',
+        salt: saltB64,
+        verifier: verifierB64,
+        iv: bufToBase64(iv.buffer),
+        ciphertext: bufToBase64(cipherBuf),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    async function decryptEnvelope(envelope, password) {
+      const saltBuf = base64ToBuf(envelope.salt);
+      const { aesKey, verifierB64 } = await deriveAesKeyAndVerifier(password, saltBuf);
+      if (envelope.verifier && verifierB64 !== envelope.verifier) {
+        throw new Error('INVALID_PASSWORD');
+      }
+      const ivBuf = new Uint8Array(base64ToBuf(envelope.iv));
+      const cipherBuf = base64ToBuf(envelope.ciphertext);
+      const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBuf }, aesKey, cipherBuf);
+      const dec = new TextDecoder();
+      const parsed = JSON.parse(dec.decode(plainBuf));
+      return { parsed, aesKey, saltB64: envelope.salt, verifierB64 };
+    }
+
+    function getStoredEncryptedEnvelope() {
+      try {
+        const unifiedRaw = localStorage.getItem(UNIFIED_STORAGE_KEY);
+        if (unifiedRaw) {
+          const p = JSON.parse(unifiedRaw);
+          if (p && p.ciphertext && p.salt && p.iv) return p;
+        }
+        const emrRaw = localStorage.getItem(LEGACY_EMR_KEY);
+        if (emrRaw) {
+          const p = JSON.parse(emrRaw);
+          if (p && p.ciphertext && p.salt && p.iv) return p;
+        }
+      } catch (e) {}
+      if (EMBEDDED_ENCRYPTED_SNAPSHOT && EMBEDDED_ENCRYPTED_SNAPSHOT.ciphertext) {
+        return EMBEDDED_ENCRYPTED_SNAPSHOT;
+      }
+      return null;
+    }
+
+    function showAuthScreen() {
+      const overlay = document.getElementById('auth-overlay');
+      const setupForm = document.getElementById('auth-setup-form');
+      const loginForm = document.getElementById('auth-login-form');
+      const titleEl = document.getElementById('auth-title');
+      const subEl = document.getElementById('auth-subtitle');
+
+      overlay.classList.remove('hidden');
+      overlay.classList.add('flex');
+
+      const setupSyncInp = document.getElementById('setup-sync-id');
+      const loginSyncInp = document.getElementById('login-sync-id');
+      if (setupSyncInp) setupSyncInp.value = activeSyncRoomId || '';
+      if (loginSyncInp) loginSyncInp.value = activeSyncRoomId || '';
+
+      const envelope = getStoredEncryptedEnvelope();
+      if (envelope || activeSyncRoomId) {
+        setupForm.classList.add('hidden');
+        loginForm.classList.remove('hidden');
+        titleEl.textContent = '통합 치료차트 · 스케줄 로그인';
+        subEl.textContent = '암호화된 아동 치료차트와 개인 치료스케줄을 열람하려면 비밀번호를 입력하세요.';
+        setTimeout(() => document.getElementById('login-pw')?.focus(), 50);
+      } else {
+        loginForm.classList.add('hidden');
+        setupForm.classList.remove('hidden');
+        titleEl.textContent = '통합 시스템 보안 비밀번호 설정';
+        subEl.textContent = '최초 1회 비밀번호를 설정하면 차트와 스케줄·실적이 암호화되어 저장됩니다.';
+        setTimeout(() => document.getElementById('setup-pw')?.focus(), 50);
+      }
+      if (typeof lucide !== 'undefined' && typeof lucide.createIcons === 'function') {
+        lucide.createIcons();
+      }
+    }
+
+    function hideAuthScreen() {
+      const overlay = document.getElementById('auth-overlay');
+      overlay.classList.add('hidden');
+      overlay.classList.remove('flex');
+      document.getElementById('login-pw').value = '';
+      document.getElementById('setup-pw').value = '';
+      document.getElementById('setup-pw-confirm').value = '';
+    }
+
+    async function saveUnifiedData() {
+      try {
+        if (!activeCryptoKey || !activeCryptoSaltB64) return;
+        const payload = {
+          children: appState.children,
+          schedule: scheduleState,
+        };
+        const envelope = await encryptUnifiedPayload(payload, activeCryptoKey, activeCryptoSaltB64, activePasswordVerifierB64);
+        localStorage.setItem(UNIFIED_STORAGE_KEY, JSON.stringify(envelope));
+        if (activeSyncRoomId) {
+          await pushEnvelopeToCloud(envelope);
+        }
+      } catch (e) {
+        showToast('통합 데이터 암호화 저장 중 오류가 발생했습니다.', 'error');
+      }
+    }
+
+    async function saveData() {
+      await saveUnifiedData();
+    }
+
+    async function handleAuthSetup(e) {
+      e.preventDefault();
+      const pw = document.getElementById('setup-pw').value;
+      const pwConfirm = document.getElementById('setup-pw-confirm').value;
+      const rawSyncId = document.getElementById('setup-sync-id')?.value || '';
+      const errEl = document.getElementById('setup-error-msg');
+      errEl.classList.add('hidden');
+
+      if (pw.length < 4) {
+        errEl.textContent = '비밀번호는 4자 이상으로 설정해 주세요.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (pw !== pwConfirm) {
+        errEl.textContent = '비밀번호 확인이 일치하지 않습니다.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      try {
+        const cleanSyncId = sanitizeSyncRoomId(rawSyncId);
+        if (cleanSyncId) {
+          activeSyncRoomId = cleanSyncId;
+          localStorage.setItem(SYNC_ROOM_STORAGE_KEY, cleanSyncId);
+        }
+
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const saltB64 = bufToBase64(salt.buffer);
+        const { aesKey, verifierB64 } = await deriveAesKeyAndVerifier(pw, salt.buffer);
+        activeCryptoKey = aesKey;
+        activeCryptoSaltB64 = saltB64;
+        activePasswordVerifierB64 = verifierB64;
+
+        let initialChildren = null;
+        for (const k of LEGACY_PLAINTEXT_KEYS) {
+          const legacyRaw = localStorage.getItem(k);
+          if (legacyRaw) {
+            const parsed = JSON.parse(legacyRaw);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              initialChildren = parsed;
+              break;
+            }
+          }
+        }
+        if (!initialChildren) {
+          initialChildren = buildDefaultChildrenData();
+        }
+        appState.children = initialChildren;
+        mergeShinHayulRecordsIfNeeded(appState.children);
+
+        initScheduleStateFromLegacyOrDefault();
+
+        await saveUnifiedData();
+        LEGACY_PLAINTEXT_KEYS.forEach((k) => localStorage.removeItem(k));
+
+        if (appState.children.length > 0) {
+          appState.selectedChildId = appState.children[0].id;
+        }
+        hideAuthScreen();
+        bootstrapAfterUnlock();
+        startCloudRealtimeListener();
+        showToast('통합 시스템 암호화 설정이 완료되었습니다.');
+      } catch (err) {
+        console.error('Setup error:', err);
+        errEl.textContent = '암호화 초기화 중 오류가 발생했습니다: ' + (err?.message || '알 수 없는 오류');
+        errEl.classList.remove('hidden');
+      }
+    }
+
+    async function handleAuthLogin(e) {
+      e.preventDefault();
+      const pw = document.getElementById('login-pw').value;
+      const rawSyncId = document.getElementById('login-sync-id')?.value || '';
+      const errEl = document.getElementById('login-error-msg');
+      errEl.classList.add('hidden');
+
+      const cleanSyncId = sanitizeSyncRoomId(rawSyncId);
+      if (cleanSyncId) {
+        activeSyncRoomId = cleanSyncId;
+        localStorage.setItem(SYNC_ROOM_STORAGE_KEY, cleanSyncId);
+      }
+
+      let envelope = null;
+      if (activeSyncRoomId) {
+        envelope = await fetchCloudEnvelope(activeSyncRoomId);
+      }
+      if (!envelope) {
+        envelope = getStoredEncryptedEnvelope();
+      }
+      if (!envelope) {
+        showAuthScreen();
+        return;
+      }
+
+      try {
+        const { parsed, aesKey, saltB64, verifierB64 } = await decryptEnvelope(envelope, pw);
+        activeCryptoKey = aesKey;
+        activeCryptoSaltB64 = saltB64;
+        activePasswordVerifierB64 = verifierB64;
+        localStorage.setItem(UNIFIED_STORAGE_KEY, JSON.stringify(envelope));
+
+        let needSave = false;
+        if (Array.isArray(parsed)) {
+          appState.children = parsed.length > 0 ? parsed : buildDefaultChildrenData();
+          initScheduleStateFromLegacyOrDefault();
+          needSave = true;
+        } else if (parsed && typeof parsed === 'object') {
+          appState.children = Array.isArray(parsed.children) && parsed.children.length > 0 ? parsed.children : buildDefaultChildrenData();
+          if (parsed.schedule) {
+            scheduleState = normalizeScheduleState(parsed.schedule);
+          } else {
+            initScheduleStateFromLegacyOrDefault();
+            needSave = true;
+          }
+        }
+
+        if (mergeShinHayulRecordsIfNeeded(appState.children)) {
+          needSave = true;
+        }
+        if (scheduleState && scheduleState.monthlyReports) {
+          Object.keys(scheduleState.monthlyReports).forEach((ym) => {
+            const rep = scheduleState.monthlyReports[ym];
+            if (rep && rep.speech) {
+              rep.speech.resSil = null;
+              rep.speech.resGeon = null;
+              rep.speech.resYeon = null;
+            }
+            if (rep && rep.diag) {
+              rep.diag.resSil = null;
+              rep.diag.resGeon = null;
+              rep.diag.resYeon = null;
+            }
+          });
+          needSave = true;
+        }
+        if (needSave) {
+          await saveUnifiedData();
+        }
+        if (appState.children.length > 0 && !appState.selectedChildId) {
+          appState.selectedChildId = appState.children[0].id;
+        }
+
+        hideAuthScreen();
+        bootstrapAfterUnlock();
+        startCloudRealtimeListener();
+        showToast('통합 치료차트 · 스케줄 잠금이 해제되었습니다.');
+      } catch (err) {
+        console.error('Login error:', err);
+        if (err && (err.message === 'INVALID_PASSWORD' || err.name === 'OperationError')) {
+          errEl.textContent = '비밀번호가 올바르지 않습니다. 다시 확인해 주세요.';
+        } else {
+          errEl.textContent = '로그인 처리 중 오류가 발생했습니다: ' + (err?.message || '알 수 없는 오류');
+        }
+        errEl.classList.remove('hidden');
+      }
+    }
+
+    function bootstrapAfterUnlock() {
+      updateRegisteredChildrenDatalist();
+      document.getElementById('navChildCountBadge').textContent = appState.children.length;
+      renderScheduleAll();
+      renderChildList();
+      renderWorkspace();
+      switchAppModule(currentModule);
+    }
+
+    function switchAppModule(modName) {
+      currentModule = modName;
+      const schedView = document.getElementById('module-schedule-view');
+      const emrView = document.getElementById('module-emr-view');
+      const schedBtn = document.getElementById('navModuleScheduleBtn');
+      const emrBtn = document.getElementById('navModuleEmrBtn');
+
+      if (modName === 'SCHEDULE') {
+        schedView.classList.remove('hidden');
+        emrView.classList.add('hidden');
+        schedBtn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-indigo-600 text-white shadow-xs cursor-pointer';
+        emrBtn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 text-slate-600 hover:text-slate-900 cursor-pointer';
+        renderScheduleAll();
+      } else {
+        schedView.classList.add('hidden');
+        emrView.classList.remove('hidden');
+        emrBtn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-brand-600 text-white shadow-xs cursor-pointer';
+        schedBtn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 text-slate-600 hover:text-slate-900 cursor-pointer';
+        renderChildList();
+        renderWorkspace();
+      }
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function openChildChartFromSchedule(clientName, dateStr, timeRangeStr) {
+      const targetChild = appState.children.find((c) => c.name === clientName);
+      if (!targetChild) {
+        showToast(`'${clientName}' 아동이 치료차트 명단에 없습니다.`, 'info');
+        return;
+      }
+      appState.selectedChildId = targetChild.id;
+      appState.activeTab = 'notes';
+      appState.editingNoteId = null;
+      switchAppModule('EMR');
+
+      setTimeout(() => {
+        const dateInput = document.getElementById('note-date');
+        const timeInput = document.getElementById('note-time');
+        if (dateInput && dateStr) {
+          dateInput.value = dateStr;
+        }
+        if (timeInput && timeRangeStr) {
+          timeInput.value = timeRangeStr;
+        }
+        showToast(`${clientName} 아동의 프로그레스 노트 화면으로 이동했습니다.`);
+      }, 60);
+    }
+
+    function lockApplication() {
+      activeCryptoKey = null;
+      appState.children = [];
+      document.getElementById('main-workspace').innerHTML = '';
+      document.getElementById('child-list-container').innerHTML = '';
+      showAuthScreen();
+      showToast('화면이 잠금 처리되었습니다.', 'info');
+    }
+
+    function openChangePasswordModal() {
+      document.getElementById('cur-pw-input').value = '';
+      document.getElementById('new-pw-input').value = '';
+      document.getElementById('new-pw-confirm-input').value = '';
+      document.getElementById('change-pw-error').classList.add('hidden');
+      const modal = document.getElementById('change-pw-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function closeChangePasswordModal() {
+      const modal = document.getElementById('change-pw-modal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    async function handleChangePassword(e) {
+      e.preventDefault();
+      const curPw = document.getElementById('cur-pw-input').value;
+      const newPw = document.getElementById('new-pw-input').value;
+      const confirmPw = document.getElementById('new-pw-confirm-input').value;
+      const errEl = document.getElementById('change-pw-error');
+      errEl.classList.add('hidden');
+
+      if (newPw !== confirmPw) {
+        errEl.textContent = '새 비밀번호 확인이 일치하지 않습니다.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      try {
+        const curSaltBuf = base64ToBuf(activeCryptoSaltB64);
+        const curCheck = await deriveAesKeyAndVerifier(curPw, curSaltBuf);
+        if (curCheck.verifierB64 !== activePasswordVerifierB64) {
+          errEl.textContent = '현재 비밀번호가 일치하지 않습니다.';
+          errEl.classList.remove('hidden');
+          return;
+        }
+
+        const newSalt = crypto.getRandomValues(new Uint8Array(16));
+        const newSaltB64 = bufToBase64(newSalt.buffer);
+        const derived = await deriveAesKeyAndVerifier(newPw, newSalt.buffer);
+        activeCryptoKey = derived.aesKey;
+        activeCryptoSaltB64 = newSaltB64;
+        activePasswordVerifierB64 = derived.verifierB64;
+
+        await saveUnifiedData();
+        closeChangePasswordModal();
+        showToast('비밀번호가 변경되고 통합 데이터가 새 키로 재암호화되었습니다.');
+      } catch (err) {
+        errEl.textContent = '비밀번호 변경 중 오류가 발생했습니다.';
+        errEl.classList.remove('hidden');
+      }
+    }
+
+    function confirmFactoryResetAuth() {
+      openConfirmModal(
+        '비밀번호 분실 초기화',
+        '암호화된 로컬 데이터를 삭제하고 새 비밀번호 설정 및 기본 데이터로 초기화하시겠습니까?',
+        () => {
+          localStorage.removeItem(UNIFIED_STORAGE_KEY);
+          localStorage.removeItem(LEGACY_EMR_KEY);
+          localStorage.removeItem(LEGACY_SCHEDULE_KEY);
+          LEGACY_PLAINTEXT_KEYS.forEach((k) => localStorage.removeItem(k));
+          activeCryptoKey = null;
+          activeCryptoSaltB64 = null;
+          activePasswordVerifierB64 = null;
+          showAuthScreen();
+          showToast('초기화되었습니다. 새 비밀번호를 설정해 주세요.', 'info');
+        }
+      );
+    }
+
+    // =========================================================================
+    // [PART 2] 개인 치료스케줄 · 월별 실적 관리 모듈
+    // =========================================================================
+    const START_HOUR = 9;
+    const END_HOUR = 18;
+    const PIXELS_PER_MIN = 1.8; // 10분 = 18px, 1시간 = 108px
+    const DAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
+
+    function formatDateStr(dateObj) {
+      const y = dateObj.getFullYear();
+      const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+      const d = String(dateObj.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    function parseDateStr(str) {
+      const [y, m, d] = str.split('-').map(Number);
+      return new Date(y, m - 1, d);
+    }
+
+    function getMondayOfWeek(dateInput) {
+      const d = typeof dateInput === 'string' ? parseDateStr(dateInput) : new Date(dateInput);
+      const day = d.getDay();
+      const diff = day === 0 ? -6 : 1 - day;
+      d.setDate(d.getDate() + diff);
+      return formatDateStr(d);
+    }
+
+    function addDays(dateStr, days) {
+      const d = parseDateStr(dateStr);
+      d.setDate(d.getDate() + days);
+      return formatDateStr(d);
+    }
+
+    function formatShortDate(dateStr) {
+      const [, m, d] = dateStr.split('-');
+      return `${m}/${d}`;
+    }
+
+    function timeStrToMinutes(timeStr) {
+      const [h, m] = timeStr.split(':').map(Number);
+      return h * 60 + m;
+    }
+
+    function minutesToTimeStr(totalMins) {
+      const h = Math.floor(totalMins / 60);
+      const m = totalMins % 60;
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    }
+
+    function getNthWeekdayOfMonth(dateStr) {
+      const d = parseDateStr(dateStr);
+      return Math.ceil(d.getDate() / 7);
+    }
+
+    function getSessionDurationInfo(units, customTotalMins = null) {
+      if (customTotalMins && Number(customTotalMins) > 0) {
+        const total = Number(customTotalMins);
+        const consult = 10;
+        const therapy = Math.max(10, total - consult);
+        return { therapyMins: therapy, consultMins: consult, totalMins: total };
+      }
+      if (Number(units) === 2) {
+        return { therapyMins: 60, consultMins: 10, totalMins: 70 };
+      }
+      return { therapyMins: 30, consultMins: 10, totalMins: 40 };
+    }
+
+    function getKoreanHolidayName(dateStr) {
+      if (!dateStr) return null;
+      const mmdd = dateStr.slice(5);
+      const fixedSolarHolidays = {
+        '01-01': '신정 (새해 첫날)',
+        '03-01': '삼일절',
+        '05-05': '어린이날',
+        '06-06': '현충일',
+        '08-15': '광복절',
+        '10-03': '개천절',
+        '10-09': '한글날',
+        '12-25': '성탄절 (크리스마스)',
+      };
+      if (fixedSolarHolidays[mmdd]) {
+        return fixedSolarHolidays[mmdd];
+      }
+
+      const lunarAndSubstituteHolidays = {
+        '2026-02-16': '설날 연휴',
+        '2026-02-17': '설날',
+        '2026-02-18': '설날 연휴',
+        '2026-03-02': '삼일절 대체공휴일',
+        '2026-05-24': '부처님오신날',
+        '2026-05-25': '부처님오신날 대체공휴일',
+        '2026-06-03': '지방선거일 (공휴일)',
+        '2026-08-17': '광복절 대체공휴일',
+        '2026-09-24': '추석 연휴',
+        '2026-09-25': '추석',
+        '2026-09-26': '추석 연휴',
+        '2026-10-05': '개천절 대체공휴일',
+        '2027-02-06': '설날 연휴',
+        '2027-02-07': '설날',
+        '2027-02-08': '설날 연휴',
+        '2027-02-09': '설날 대체공휴일',
+        '2027-05-13': '부처님오신날',
+        '2027-08-16': '광복절 대체공휴일',
+        '2027-09-14': '추석 연휴',
+        '2027-09-15': '추석',
+        '2027-09-16': '추석 연휴',
+        '2027-10-04': '개천절 대체공휴일',
+        '2027-10-11': '한글날 대체공휴일',
+        '2027-12-27': '성탄절 대체공휴일',
+        '2028-01-26': '설날 연휴',
+        '2028-01-27': '설날',
+        '2028-01-28': '설날 연휴',
+        '2028-05-02': '부처님오신날',
+        '2028-10-02': '추석 연휴',
+        '2028-10-03': '추석 · 개천절',
+        '2028-10-04': '추석 연휴',
+        '2028-10-05': '추석 대체공휴일',
+      };
+      return lunarAndSubstituteHolidays[dateStr] || null;
+    }
+
+    const DEFAULT_BASE_MONDAY = '2026-11-30';
+
+    function createDefaultFixedWorks() {
+      return [
+        { id: 'fw_lunch', title: '점심 시간', subType: 'LUNCH', dayOfWeek: 0, weekPattern: 'ALL', startMinutes: 12 * 60, totalMins: 60, memo: '매일 12:00 ~ 13:00 점심시간' },
+        { id: 'fw_mon_clean', title: '복도 청소 및 치료실 청소', subType: 'WORK', dayOfWeek: 1, weekPattern: 'ALL', startMinutes: 9 * 60, totalMins: 60, memo: '매주 월요일 오전 치료실 환경 정비' },
+        { id: 'fw_wed_diag', title: '통합평가/사정회의', subType: 'DIAG', dayOfWeek: 3, weekPattern: '2,4', startMinutes: 10 * 60, totalMins: 120, memo: '매월 2주·4주 수요일 고정 영역별 진단평가 · 월 실적표 자동 연동' },
+        { id: 'fw_fri_meeting', title: '주간 팀회의', subType: 'WORK', dayOfWeek: 5, weekPattern: 'ALL', startMinutes: 11 * 60 + 30, totalMins: 30, memo: '매주 금요일 11:30 ~ 12:00 주간 팀회의' },
+        { id: 'fw_fri_docs', title: '서류 작성', subType: 'WORK', dayOfWeek: 5, weekPattern: 'ALL', startMinutes: 16 * 60, totalMins: 60, memo: '매주 금요일 주간 치료일지 및 행정 서류 정리' },
+        { id: 'fw_fri_clean', title: '치료실 정리', subType: 'WORK', dayOfWeek: 5, weekPattern: 'ALL', startMinutes: 17 * 60, totalMins: 60, memo: '매주 금요일 교구 소독 및 치료실 정리' },
+      ];
+    }
+
+    function createDefaultScheduleState() {
+      const baseMonday = DEFAULT_BASE_MONDAY;
+      return {
+        currentWeekMonday: baseMonday,
+        reportMonth: '2026-12',
+        fixedWorks: createDefaultFixedWorks(),
+        rules: [
+          { id: 'rule_mon_1', clientName: '김현진', therapyType: '언어치료', dayOfWeek: 1, startMinutes: 10 * 60, sessionUnits: 2, customTotalMins: 60, subDetailText: '김현진1(10:00-10:40) / 김현진2(10:40-11:00)', startDate: '2026-01-01', endDate: '2028-04-05', scheduledChange: null },
+          { id: 'rule_mon_2', clientName: '신윤아', therapyType: '언어치료', dayOfWeek: 1, startMinutes: 15 * 60 + 10, sessionUnits: 2, customTotalMins: 70, subDetailText: '신윤아1(15:10-15:50) / 신윤아2(15:50-16:20)', startDate: '2026-01-01', endDate: '2027-08-03', scheduledChange: null },
+          { id: 'rule_mon_3', clientName: '김진율', therapyType: '언어치료', dayOfWeek: 1, startMinutes: 16 * 60 + 30, sessionUnits: 1, customTotalMins: 40, subDetailText: '김진율1(16:30-17:10)', startDate: '2026-01-01', endDate: '2027-01-14', scheduledChange: null },
+          { id: 'rule_tue_1', clientName: '문소은', therapyType: '언어치료', dayOfWeek: 2, startMinutes: 9 * 60 + 10, sessionUnits: 2, customTotalMins: 80, subDetailText: '문소은1(09:10-09:50) / 문소은2(09:50-10:30)', startDate: '2026-01-01', endDate: '2027-11-13', scheduledChange: null },
+          { id: 'rule_tue_2', clientName: '최준서', therapyType: '언어치료', dayOfWeek: 2, startMinutes: 10 * 60 + 30, sessionUnits: 2, customTotalMins: 80, subDetailText: '최준서1(10:30-11:10) / 최준서2(11:10-11:50)', startDate: '2026-01-01', endDate: '2027-11-20', scheduledChange: null },
+          { id: 'rule_tue_3', clientName: '신하율', therapyType: '언어치료', dayOfWeek: 2, startMinutes: 13 * 60 + 50, sessionUnits: 2, customTotalMins: 70, subDetailText: '신하율1(13:50-14:20) / 신하율2(14:20-15:00)', startDate: '2026-01-01', endDate: '2027-01-08', scheduledChange: null },
+          { id: 'rule_tue_4', clientName: '박권영', therapyType: '언어치료', dayOfWeek: 2, startMinutes: 15 * 60, sessionUnits: 2, customTotalMins: 60, subDetailText: '박권영1(15:00-15:30) / 박권영2(15:30-16:00)', startDate: '2026-01-01', endDate: '2028-06-03', scheduledChange: null },
+          { id: 'rule_tue_5', clientName: '전예성', therapyType: '언어치료', dayOfWeek: 2, startMinutes: 16 * 60 + 10, sessionUnits: 2, customTotalMins: 70, subDetailText: '전예성1(16:10-16:40) / 전예성2(16:40-17:20)', startDate: '2026-01-01', endDate: '2027-05-20', scheduledChange: null },
+          { id: 'rule_wed_1', clientName: '김연', therapyType: '언어치료', dayOfWeek: 3, startMinutes: 9 * 60, sessionUnits: 2, customTotalMins: 60, subDetailText: '김연1(09:00-09:30) / 김연2(09:30-10:00)', startDate: '2026-01-01', endDate: '2028-01-13', scheduledChange: null },
+          { id: 'rule_wed_2', clientName: '김시원', therapyType: '언어치료', dayOfWeek: 3, startMinutes: 13 * 60 + 50, sessionUnits: 2, customTotalMins: 70, subDetailText: '김시원1(13:50-14:20) / 김시원2(14:20-15:00)', startDate: '2026-01-01', endDate: '2028-10-20', scheduledChange: null },
+          { id: 'rule_wed_3', clientName: '김채민', therapyType: '언어치료', dayOfWeek: 3, startMinutes: 15 * 60 + 10, sessionUnits: 2, customTotalMins: 70, subDetailText: '김채민1(15:10-15:40) / 김채민2(15:40-16:20)', startDate: '2026-01-01', endDate: '2027-09-30', scheduledChange: null },
+          { id: 'rule_wed_4', clientName: '이다니엘', therapyType: '언어치료', dayOfWeek: 3, startMinutes: 16 * 60 + 20, sessionUnits: 2, customTotalMins: 70, subDetailText: '이다니엘1(16:20-16:50) / 이다니엘2(16:50-17:30)', startDate: '2026-01-01', endDate: '2028-03-31', scheduledChange: null },
+          { id: 'rule_thu_1', clientName: '나인우', therapyType: '언어치료', dayOfWeek: 4, startMinutes: 9 * 60 + 10, sessionUnits: 2, customTotalMins: 70, subDetailText: '나인우1·2 연강(09:10-10:20 · 치료60+상담10)', startDate: '2026-01-01', endDate: '2028-06-04', scheduledChange: null },
+          { id: 'rule_thu_2', clientName: '최민호', therapyType: '언어치료', dayOfWeek: 4, startMinutes: 10 * 60 + 20, sessionUnits: 2, customTotalMins: 70, subDetailText: '최민호1(10:20-10:50) / 최민호2(10:50-11:30)', startDate: '2026-01-01', endDate: '2028-11-04', scheduledChange: null },
+          { id: 'rule_thu_3', clientName: '강민제', therapyType: '언어치료', dayOfWeek: 4, startMinutes: 14 * 60 + 5, sessionUnits: 2, customTotalMins: 60, subDetailText: '강민제1(14:05-14:35) / 강민제2(14:35-15:05)', startDate: '2026-01-01', endDate: '2027-05-07', scheduledChange: null },
+          { id: 'rule_thu_4', clientName: '원진영', therapyType: '언어치료', dayOfWeek: 4, startMinutes: 16 * 60 + 10, sessionUnits: 2, customTotalMins: 70, subDetailText: '원진영1(16:10-16:40) / 원진영2(16:40-17:20)', startDate: '2026-01-01', endDate: '2028-03-04', scheduledChange: null },
+        ],
+        overrides: {},
+        makeups: [],
+        orgEvents: [],
+        vacations: [],
+        overtimes: [],
+        monthlyReports: {
+          '2026-12': {
+            speech: { planSil: 25, planGeon: 1407, planYeon: 1407, prevSil: 24, prevGeon: 1152, prevYeon: 1152, resNew: 1, resSil: null, resGeon: null, resYeon: null },
+            diag: { planSil: 18, planGeon: 18, planYeon: 18, prevSil: 11, prevGeon: 11, prevYeon: 11, resNew: 2, resSil: null, resGeon: null, resYeon: null },
+            proc: { planSil: 25, planGeon: 50, planYeon: 50, prevSil: 24, prevGeon: 62, prevYeon: 62, resNew: 1, resSil: 6, resGeon: 10, resYeon: 10 },
+            follow: { planSil: 4, planGeon: 4, planYeon: 4, prevSil: 0, prevGeon: 0, prevYeon: 0, resNew: 0, resSil: 0, resGeon: 0, resYeon: 0 },
+          },
+        },
+      };
+    }
+
+    let scheduleState = createDefaultScheduleState();
+
+    function renderTimeAxis() {
+      const axisEl = document.getElementById('timeAxisColumn');
+      if (!axisEl) return;
+      let html = '';
+      for (let h = START_HOUR; h <= END_HOUR; h++) {
+        const topPx = (h - START_HOUR) * 60 * PIXELS_PER_MIN;
+        const label = `${String(h).padStart(2, '0')}:00`;
+        const offsetClass = h === START_HOUR ? 'top-1' : h === END_HOUR ? '-top-3.5' : '-top-2.5';
+        html += `<div style="top:${topPx}px" class="absolute right-2 ${offsetClass} text-[11px] font-semibold text-slate-400 tabular-nums">${label}</div>`;
+      }
+      axisEl.innerHTML = html;
+    }
+
+    function renderScheduleAll() {
+      renderTimeAxis();
+      const weekLabel = document.getElementById('weekRangeLabel');
+      const subLabel = document.getElementById('weekDateSubLabel');
+      const headersEl = document.getElementById('dayHeadersContainer');
+      const colsEl = document.getElementById('dayColumnsContainer');
+      const monday = scheduleState.currentWeekMonday || DEFAULT_BASE_MONDAY;
+      const friday = addDays(monday, 4);
+
+      if (weekLabel) {
+        const d = parseDateStr(monday);
+        const weekNum = Math.ceil(d.getDate() / 7);
+        weekLabel.textContent = `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${weekNum}주차`;
+      }
+      if (subLabel) {
+        subLabel.textContent = `${formatShortDate(monday)} (월) ~ ${formatShortDate(friday)} (금)`;
+      }
+
+      if (headersEl) {
+        headersEl.innerHTML = Array.from({ length: 5 }, (_, i) => {
+          const ds = addDays(monday, i);
+          const dayName = DAY_NAMES[i + 1];
+          const holiday = getKoreanHolidayName(ds);
+          const isWeekendOrHoliday = Boolean(holiday);
+          return `
+            <div class="py-2 px-1.5 text-center border-r border-slate-200 last:border-r-0 ${isWeekendOrHoliday ? 'bg-rose-50/70' : ''}">
+              <div class="text-xs font-bold ${isWeekendOrHoliday ? 'text-rose-600' : 'text-slate-800'}">${dayName} (${formatShortDate(ds)})</div>
+              ${holiday ? `<div class="text-[10px] font-semibold text-rose-500 truncate">${escapeHtml(holiday)}</div>` : ''}
+            </div>
+          `;
+        }).join('');
+      }
+
+      if (colsEl) {
+        const lunchTopPx = (12 * 60 - START_HOUR * 60) * PIXELS_PER_MIN;
+        const lunchHeightPx = 60 * PIXELS_PER_MIN;
+        colsEl.innerHTML = Array.from({ length: 5 }, (_, i) => {
+          const ds = addDays(monday, i);
+          const dayOfWeek = i + 1;
+          const nthWeek = getNthWeekdayOfMonth(ds);
+          const holiday = getKoreanHolidayName(ds);
+
+          let blocksHtml = '';
+
+          (scheduleState.fixedWorks || []).forEach((fw) => {
+            const matchesDay = Number(fw.dayOfWeek) === 0 || Number(fw.dayOfWeek) === dayOfWeek;
+            if (!matchesDay) return;
+            if (fw.weekPattern && fw.weekPattern !== 'ALL') {
+              const allowedWeeks = String(fw.weekPattern).split(',').map((n) => Number(n.trim()));
+              if (!allowedWeeks.includes(nthWeek)) return;
+            }
+            const topPx = (Number(fw.startMinutes) - START_HOUR * 60) * PIXELS_PER_MIN;
+            const heightPx = Math.max(24, Number(fw.totalMins || 60) * PIXELS_PER_MIN);
+            const endTime = minutesToTimeStr(Number(fw.startMinutes) + Number(fw.totalMins || 60));
+            const startTime = minutesToTimeStr(Number(fw.startMinutes));
+            const isLunch = fw.subType === 'LUNCH';
+            const isDiag = fw.subType === 'DIAG';
+            const cardStyle = isLunch
+              ? 'bg-amber-100/80 border-amber-300 text-amber-900'
+              : isDiag
+              ? 'bg-purple-100/85 border-purple-300 text-purple-900'
+              : 'bg-slate-200/80 border-slate-300 text-slate-800';
+
+            blocksHtml += `
+              <div style="top: ${topPx}px; height: ${heightPx}px;" class="absolute left-1 right-1 rounded-lg border px-2 py-1 overflow-hidden shadow-2xs ${cardStyle}">
+                <div class="text-[11px] font-extrabold truncate">${escapeHtml(fw.title)}</div>
+                <div class="text-[10px] opacity-80 tabular-nums">${startTime} ~ ${endTime}</div>
+              </div>
+            `;
+          });
+
+          (scheduleState.rules || []).forEach((rule) => {
+            if (Number(rule.dayOfWeek) !== dayOfWeek) return;
+            if (rule.startDate && ds < rule.startDate) return;
+            if (rule.endDate && ds > rule.endDate) return;
+
+            const dur = getSessionDurationInfo(rule.sessionUnits, rule.customTotalMins);
+            const topPx = (Number(rule.startMinutes) - START_HOUR * 60) * PIXELS_PER_MIN;
+            const heightPx = Math.max(28, dur.totalMins * PIXELS_PER_MIN);
+            const startTime = minutesToTimeStr(Number(rule.startMinutes));
+            const endTime = minutesToTimeStr(Number(rule.startMinutes) + dur.totalMins);
+            const mutedClass = holiday ? 'opacity-50' : '';
+
+            blocksHtml += `
+              <div onclick="openChildChartFromSchedule('${escapeHtml(rule.clientName)}', '${ds}', '${startTime} - ${endTime}')" style="top: ${topPx}px; height: ${heightPx}px;" class="absolute left-1 right-1 rounded-xl border border-indigo-300 bg-indigo-50/95 hover:bg-indigo-100/95 text-indigo-950 px-2 py-1.5 overflow-hidden shadow-2xs cursor-pointer transition ${mutedClass}">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-xs font-extrabold truncate">${escapeHtml(rule.clientName)}</span>
+                  <span class="text-[10px] font-bold px-1.5 py-0.2 rounded bg-indigo-200/80 text-indigo-900 shrink-0">${escapeHtml(rule.therapyType || '언어치료')}</span>
+                </div>
+                <div class="text-[10px] font-semibold text-indigo-700 tabular-nums mt-0.5">${startTime} ~ ${endTime} (${dur.totalMins}분)</div>
+                ${rule.subDetailText ? `<div class="text-[10px] text-indigo-800/80 truncate mt-0.5">${escapeHtml(rule.subDetailText)}</div>` : ''}
+              </div>
+            `;
+          });
+
+          return `
+            <div data-col-date="${ds}" class="relative border-r border-slate-200/80 last:border-r-0 h-full">
+              <div class="absolute inset-x-0 bg-amber-50/40 pointer-events-none" style="top: ${lunchTopPx}px; height: ${lunchHeightPx}px;"></div>
+              ${blocksHtml}
+            </div>
+          `;
+        }).join('');
+      }
+
+      if (typeof lucide !== 'undefined') {
+        lucide.createIcons();
+      }
+    }
+
+    function getTodayISO() {
+      const now = new Date();
+      return formatDateStr(now);
+    }
+
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function calculateShortAge(dobStr) {
+      if (!dobStr) return '';
+      const dob = parseDateStr(dobStr);
+      const now = new Date();
+      if (isNaN(dob.getTime())) return '';
+      let years = now.getFullYear() - dob.getFullYear();
+      let months = now.getMonth() - dob.getMonth();
+      if (now.getDate() < dob.getDate()) months -= 1;
+      if (months < 0) {
+        years -= 1;
+        months += 12;
+      }
+      if (years < 0) return '0개월';
+      return years > 0 ? `만 ${years}세 ${months}개월` : `${months}개월`;
+    }
+
+    function showToast(message, type = 'success') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const toast = document.createElement('div');
+      const toneClass =
+        type === 'error'
+          ? 'bg-rose-600 text-white'
+          : type === 'info'
+          ? 'bg-slate-800 text-white'
+          : 'bg-brand-700 text-white';
+      toast.className = `px-4 py-2.5 rounded-xl shadow-lg text-xs font-bold flex items-center gap-2 transition ${toneClass}`;
+      toast.textContent = message;
+      container.appendChild(toast);
+      setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transition = 'opacity 0.25s ease';
+        setTimeout(() => toast.remove(), 260);
+      }, 2800);
+    }
+
+    let pendingConfirmCallback = null;
+
+    function openConfirmModal(title, message, onConfirm) {
+      const modal = document.getElementById('confirm-modal');
+      const titleEl = document.getElementById('confirm-modal-title');
+      const msgEl = document.getElementById('confirm-modal-msg');
+      const yesBtn = document.getElementById('confirm-modal-yes-btn');
+      if (!modal || !yesBtn) {
+        if (typeof onConfirm === 'function') onConfirm();
+        return;
+      }
+      if (titleEl) titleEl.textContent = title || '확인';
+      if (msgEl) msgEl.textContent = message || '진행하시겠습니까?';
+      pendingConfirmCallback = onConfirm;
+      yesBtn.onclick = () => {
+        const cb = pendingConfirmCallback;
+        closeConfirmModal();
+        if (typeof cb === 'function') cb();
+      };
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function closeConfirmModal() {
+      const modal = document.getElementById('confirm-modal');
+      if (modal) {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+      }
+      pendingConfirmCallback = null;
+    }
+
+    function normalizeScheduleState(raw) {
+      const base = createDefaultScheduleState();
+      if (!raw || typeof raw !== 'object') return base;
+      return {
+        ...base,
+        ...raw,
+        fixedWorks: Array.isArray(raw.fixedWorks) && raw.fixedWorks.length > 0 ? raw.fixedWorks : base.fixedWorks,
+        rules: Array.isArray(raw.rules) && raw.rules.length > 0 ? raw.rules : base.rules,
+        overrides: raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {},
+        makeups: Array.isArray(raw.makeups) ? raw.makeups : [],
+        orgEvents: Array.isArray(raw.orgEvents) ? raw.orgEvents : [],
+        vacations: Array.isArray(raw.vacations) ? raw.vacations : [],
+        overtimes: Array.isArray(raw.overtimes) ? raw.overtimes : [],
+        monthlyReports: raw.monthlyReports && typeof raw.monthlyReports === 'object' ? raw.monthlyReports : base.monthlyReports,
+      };
+    }
+
+    function initScheduleStateFromLegacyOrDefault() {
+      try {
+        const legacyRaw = localStorage.getItem(LEGACY_SCHEDULE_KEY);
+        if (legacyRaw) {
+          scheduleState = normalizeScheduleState(JSON.parse(legacyRaw));
+          return;
+        }
+      } catch (e) {}
+      scheduleState = createDefaultScheduleState();
+    }
+
+    function mergeShinHayulRecordsIfNeeded(childrenList) {
+      if (!Array.isArray(childrenList)) return false;
+      const target = childrenList.find((c) => c.regNumber === '2019-096' || c.name === '신하율');
+      if (!target) return false;
+      let changed = false;
+      if (!target.initialEval || !target.initialEval.selsi) {
+        target.initialEval = JSON.parse(JSON.stringify(SHIN_HAYUL_INITIAL_EVAL));
+        changed = true;
+      }
+      if (!Array.isArray(target.iepGoals) || target.iepGoals.length === 0) {
+        target.iepGoals = JSON.parse(JSON.stringify(SHIN_HAYUL_IEP_GOALS));
+        changed = true;
+      }
+      if (!target.evaluations || Object.keys(target.evaluations).length === 0) {
+        target.evaluations = JSON.parse(JSON.stringify(SHIN_HAYUL_EVALUATIONS));
+        changed = true;
+      }
+      return changed;
+    }
+
+    const PRAGMATICS_ITEMS = [
+      { num: 1, text: '요구하기 (주도적)' },
+      { num: 2, text: '거부/거절하기' },
+      { num: 3, text: '인사하기' },
+      { num: 4, text: '주의 끌기' },
+      { num: 5, text: '정보 제공하기 (설명·보고)' },
+      { num: 6, text: '질문하기' },
+      { num: 7, text: '응답하기 (질문·호명·요구)' },
+      { num: 8, text: '확인/동의하기' },
+      { num: 9, text: '항의/불만 표현하기' },
+      { num: 10, text: '감정/상태 표현하기' },
+      { num: 11, text: '의견/선호 표현하기' },
+      { num: 12, text: '허락 구하기' },
+      { num: 13, text: '제안/권유하기' },
+      { num: 14, text: '약속/의도 표현하기' },
+      { num: 15, text: '농담/놀이적 발화' },
+      { num: 16, text: '화제 개시하기' },
+      { num: 17, text: '화제 유지하기' },
+      { num: 18, text: '화제 전환하기' },
+      { num: 19, text: '차례 주고받기' },
+      { num: 20, text: '명료화 요구하기 (이해 못함 표시)' },
+      { num: 21, text: '명료화 제공하기 (다시 말해주기)' },
+      { num: 22, text: '시선 맞춤/공동주의 동반' },
+      { num: 23, text: '제스처/보완수단 병행' },
+      { num: 24, text: '상황 맥락 적합성' },
+      { num: 25, text: '대화 상대 배려 및 반응성' },
+    ];
+
+    const ASSESSMENT_TOOLS = [
+      { key: 'selsi', label: 'SELSI (수용·표현언어발달척도)' },
+      { key: 'pres', label: 'PRES (취학전 아동 수용·표현언어 발달척도)' },
+      { key: 'lssc', label: 'LSSC (학령기 아동 언어 검사)' },
+      { key: 'revt', label: 'REVT (수용·표현 어휘력 검사)' },
+      { key: 'kosect', label: 'KOSECT (구문의미이해력검사)' },
+      { key: 'tops', label: 'TOPS (언어문제해결력검사)' },
+      { key: 'fey', label: 'Fey (1986) 의사소통 유형 평가' },
+      { key: 'pragmatics', label: '기능적 언어행동 (Pragmatics · 25항목)' },
+    ];
+
+    const SHIN_HAYUL_INITIAL_EVAL = {
+      evalDate: '2026-01-10',
+      ageAtEval: '만 6세 10개월',
+      evaluator: '최일란 언어재활사',
+      selectedTools: ['selsi', 'pragmatics'],
+      selsi: {
+        receptiveRaw: '38',
+        receptiveAge: '48개월',
+        receptivePct: '20%ile',
+        expressiveRaw: '34',
+        expressiveAge: '42개월',
+        expressivePct: '15%ile',
+        totalRaw: '72',
+        totalAge: '45개월',
+        totalPct: '18%ile',
+      },
+      pragmatics: {
+        1: '+', 2: '+', 3: '+', 4: '+', 5: '-', 6: '+', 7: '+', 8: '+', 9: '-', 10: '+',
+        11: '+', 12: '-', 13: '-', 14: '+', 15: '-', 16: '+', 17: '+', 18: '-', 19: '+', 20: '-',
+        21: '+', 22: '+', 23: '+', 24: '+', 25: '+',
+      },
+    };
+
+    const SHIN_HAYUL_IEP_GOALS = [
+      { id: 'iep-sh-1', area: '표현언어·구문', goal: '연결어미(-고, -아서/어서)를 사용하여 두 문장을 자연스럽게 연결해 말한다.', status: '진행중' },
+      { id: 'iep-sh-2', area: '화용·담화', goal: '대화 상대가 이해하지 못했을 때 핵심 단어나 표현을 바꾸어 명료화 제공한다.', status: '진행중' },
+    ];
+
+    const SHIN_HAYUL_EVALUATIONS = {
+      mid1: {
+        evalDate: '2026-07-10',
+        selectedTools: ['selsi', 'pragmatics'],
+        summary: '문장 길이 및 자발적 질문·응답 빈도가 증가하였으며, 놀이 상황에서의 차례 주고받기가 안정화됨.',
+      },
+    };
+
+    function buildDefaultChildrenData() {
+      const defaults = [
+        ['2026-001', '김현진', '남', '2020-04-12', '자폐성장애', '심한 장애', '010-2101-1001'],
+        ['2026-002', '신윤아', '여', '2021-02-18', '언어발달지연', '미등록', '010-2101-1002'],
+        ['2026-003', '김진율', '남', '2022-05-09', '발달지연', '미등록', '010-2101-1003'],
+        ['2026-004', '문소은', '여', '2019-11-22', '지적장애', '경한 장애', '010-2101-1004'],
+        ['2026-005', '최준서', '남', '2020-08-14', '자폐성장애', '심한 장애', '010-2101-1005'],
+        ['2019-096', '신하율', '여', '2019-03-04', '지적장애', '경한 장애', '010-2101-1006'],
+        ['2026-007', '박권영', '남', '2021-09-27', '언어발달지연', '미등록', '010-2101-1007'],
+        ['2026-008', '전예성', '여', '2020-12-03', '발달지연', '미등록', '010-2101-1008'],
+        ['2026-009', '김연', '여', '2022-01-19', '언어발달지연', '미등록', '010-2101-1009'],
+        ['2026-010', '김시원', '남', '2021-06-11', '자폐성장애', '심한 장애', '010-2101-1010'],
+        ['2026-011', '김채민', '여', '2020-10-25', '지적장애', '경한 장애', '010-2101-1011'],
+        ['2026-012', '이다니엘', '남', '2019-07-08', '자폐성장애', '심한 장애', '010-2101-1012'],
+        ['2026-013', '나인우', '남', '2021-04-30', '언어발달지연', '미등록', '010-2101-1013'],
+        ['2026-014', '최민호', '남', '2020-02-15', '지적장애', '경한 장애', '010-2101-1014'],
+        ['2026-015', '강민제', '남', '2022-03-21', '발달지연', '미등록', '010-2101-1015'],
+        ['2026-016', '원진영', '여', '2021-11-05', '언어발달지연', '미등록', '010-2101-1016'],
+      ];
+      const list = defaults.map(([regNumber, name, gender, dob, disabilityType, severity, phone], idx) => ({
+        id: 'child-' + (idx + 1),
+        regNumber,
+        name,
+        gender,
+        dob,
+        disabilityType,
+        severity,
+        phone,
+        therapist: '최일란 언어재활사',
+        schedule: {
+          startDate: '2026-01-01',
+          mid1Date: '2026-07-01',
+          mid2Date: '2027-01-01',
+          mid3Date: '2027-07-01',
+          endDate: '2028-01-01',
+        },
+        initialEval: {
+          evalDate: '2026-01-05',
+          ageAtEval: calculateShortAge(dob),
+          evaluator: '최일란 언어재활사',
+          selectedTools: ['selsi', 'pragmatics'],
+          selsi: {},
+          pragmatics: {},
+        },
+        iepGoals: [],
+        evaluations: {},
+        notes: [],
+      }));
+      mergeShinHayulRecordsIfNeeded(list);
+      return list;
+    }
+
+    const appState = {
+      children: [],
+      selectedChildId: null,
+      activeTab: 'profile',
+      activeEvalStage: 'mid1',
+      editingNoteId: null,
+    };
+
+    function getSelectedChild() {
+      return (appState.children || []).find((c) => c.id === appState.selectedChildId) || null;
+    }
+
+    function getEnabledToolsList(evalObj) {
+      if (evalObj && Array.isArray(evalObj.selectedTools) && evalObj.selectedTools.length > 0) {
+        return evalObj.selectedTools;
+      }
+      const detected = [];
+      if (evalObj?.selsi && Object.values(evalObj.selsi).some(Boolean)) detected.push('selsi');
+      if (evalObj?.pres && Object.values(evalObj.pres).some(Boolean)) detected.push('pres');
+      if (evalObj?.lssc && Object.values(evalObj.lssc).some(Boolean)) detected.push('lssc');
+      if (evalObj?.revt && Object.values(evalObj.revt).some(Boolean)) detected.push('revt');
+      if (evalObj?.kosect && Object.values(evalObj.kosect).some(Boolean)) detected.push('kosect');
+      if (evalObj?.tops && Object.values(evalObj.tops).some(Boolean)) detected.push('tops');
+      if (evalObj?.fey && Object.values(evalObj.fey).some(Boolean)) detected.push('fey');
+      if (evalObj?.pragmatics && Object.keys(evalObj.pragmatics).length > 0) detected.push('pragmatics');
+      return detected.length > 0 ? detected : ['selsi', 'pragmatics'];
+    }
+
+    function renderToolSelectorBarHtml(prefix, selectedTools) {
+      return `
+        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/90 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-extrabold text-slate-800">실시한 검사 도구 선택 (복수 선택 가능)</span>
+            <span class="text-[11px] text-slate-500">체크한 검사 항목만 아래에 표시됩니다</span>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            ${ASSESSMENT_TOOLS.map((t) => {
+              const checked = selectedTools.includes(t.key);
+              return `
+                <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold cursor-pointer transition select-none ${
+                  checked ? 'bg-brand-600 border-brand-600 text-white shadow-2xs' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }">
+                  <input type="checkbox" data-tool-prefix="${prefix}" data-tool-key="${t.key}" ${checked ? 'checked' : ''} onchange="toggleAssessmentToolSection('${prefix}', '${t.key}', this)" class="sr-only" />
+                  <span>${checked ? '✓' : '+'} ${escapeHtml(t.label)}</span>
+                </label>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function toggleAssessmentToolSection(prefix, toolKey, checkboxEl) {
+      const checked = checkboxEl.checked;
+      const label = checkboxEl.closest('label');
+      const span = label?.querySelector('span');
+      const toolMeta = ASSESSMENT_TOOLS.find((t) => t.key === toolKey);
+      if (label && span && toolMeta) {
+        label.className = `inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold cursor-pointer transition select-none ${
+          checked ? 'bg-brand-600 border-brand-600 text-white shadow-2xs' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+        }`;
+        span.textContent = `${checked ? '✓' : '+'} ${toolMeta.label}`;
+      }
+      const section = document.getElementById(`${prefix}-tool-section-${toolKey}`);
+      if (section) {
+        if (checked) {
+          section.classList.remove('hidden');
+        } else {
+          section.classList.add('hidden');
+        }
+      }
+    }
+
+    function readSelectedToolsFromDom(prefix) {
+      const boxes = document.querySelectorAll(`input[data-tool-prefix="${prefix}"][data-tool-key]`);
+      const list = [];
+      boxes.forEach((b) => {
+        if (b.checked) list.push(b.getAttribute('data-tool-key'));
+      });
+      return list;
+    }
+
+    // 1. PRES (취학전 아동의 수용언어 및 표현언어 발달 척도)
+    function renderPresTableHtml(prefix, presObj) {
+      const p = presObj || {};
+      const g = (k) => escapeHtml(p[k] ?? '');
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">PRES (취학전 아동의 수용언어 및 표현언어 발달 척도)</span>
+            <span class="text-[11px] text-slate-500">획득 점수 · 언어발달 연령 · 백분위점수</span>
+          </div>
+          <div class="p-3 overflow-x-auto space-y-2.5">
+            <table class="w-full text-xs text-center border-collapse min-w-[460px]">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                  <th class="py-2 px-2.5 font-bold text-left">영역</th>
+                  <th class="py-2 px-2 font-bold">획득 점수</th>
+                  <th class="py-2 px-2 font-bold">언어발달 연령</th>
+                  <th class="py-2 px-2 font-bold">백분위점수</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200/80">
+                <tr>
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">수용언어</td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-rec-score" value="${g('recScore')}" placeholder="예: 58점" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-rec-age" value="${g('recAge')}" placeholder="예: 78개월 이상" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-rec-pct" value="${g('recPct')}" placeholder="예: 90%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+                <tr>
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">표현언어</td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-exp-score" value="${g('expScore')}" placeholder="예: 38점" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-exp-age" value="${g('expAge')}" placeholder="예: 56개월" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-exp-pct" value="${g('expPct')}" placeholder="예: <2%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+                <tr class="bg-slate-50/60">
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">통합언어</td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-tot-score" value="${g('totScore')}" placeholder="예: -" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-tot-age" value="${g('totAge')}" placeholder="예: 67개월" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-pres-tot-pct" value="${g('totPct')}" placeholder="예: -" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+              </tbody>
+            </table>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-600 mb-1">검사 소견 / 비고 (이중 최고 한계선 등)</label>
+              <textarea id="${prefix}-pres-note" rows="2" placeholder="예: 본 아동은 표현 언어 영역에서 이중 최고 한계선이 설정되는 일탈적 발달 상태를 보이므로 획득점수에 기초하여 언어 발달 연령을 산출함." class="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg">${g('note')}</textarea>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function readPresFromDom(prefix) {
+      const g = (id) => (document.getElementById(id)?.value || '').trim();
+      return {
+        recScore: g(`${prefix}-pres-rec-score`),
+        recAge: g(`${prefix}-pres-rec-age`),
+        recPct: g(`${prefix}-pres-rec-pct`),
+        expScore: g(`${prefix}-pres-exp-score`),
+        expAge: g(`${prefix}-pres-exp-age`),
+        expPct: g(`${prefix}-pres-exp-pct`),
+        totScore: g(`${prefix}-pres-tot-score`),
+        totAge: g(`${prefix}-pres-tot-age`),
+        totPct: g(`${prefix}-pres-tot-pct`),
+        note: g(`${prefix}-pres-note`),
+      };
+    }
+
+    // 2. LSSC (학령기 아동 언어 검사)
+    function renderLsscTableHtml(prefix, lsscObj) {
+      const l = lsscObj || {};
+      const g = (k) => escapeHtml(l[k] ?? '');
+      const subRows = [
+        { key: 'rec', label: '수용 언어', defSub: '1,5,6,7,10' },
+        { key: 'exp', label: '표현 언어', defSub: '2,3,4,8,9' },
+        { key: 'sem', label: '의미', defSub: '1,2,3,4,6' },
+        { key: 'syn', label: '문법', defSub: '5,7,8,9' },
+        { key: 'prag', label: '담화/화용', defSub: '10' },
+        { key: 'mem', label: '청각기억(보조검사)', defSub: '11' },
+      ];
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">LSSC (학령기 아동 언어 검사)</span>
+            <span class="text-[11px] text-slate-500">전체언어 결과 및 영역별 언어지수·백분위</span>
+          </div>
+          <div class="p-3 space-y-3 overflow-x-auto">
+            <div>
+              <div class="text-[11px] font-bold text-slate-700 mb-1.5">1) 전체언어 결과</div>
+              <table class="w-full text-xs text-center border-collapse min-w-[460px]">
+                <thead>
+                  <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                    <th class="py-1.5 px-2 font-bold">환산 점수의 합</th>
+                    <th class="py-1.5 px-2 font-bold">언어지수</th>
+                    <th class="py-1.5 px-2 font-bold">백분위</th>
+                    <th class="py-1.5 px-2 font-bold">신뢰구간 90%</th>
+                    <th class="py-1.5 px-2 font-bold">신뢰구간 95%</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="p-1"><input type="text" id="${prefix}-lssc-tot-scaled" value="${g('totScaled')}" placeholder="예: 96" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    <td class="p-1"><input type="text" id="${prefix}-lssc-tot-index" value="${g('totIndex')}" placeholder="예: 98" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    <td class="p-1"><input type="text" id="${prefix}-lssc-tot-pct" value="${g('totPct')}" placeholder="예: 44.7" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    <td class="p-1"><input type="text" id="${prefix}-lssc-ci90" value="${g('ci90')}" placeholder="예: 94-102" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    <td class="p-1"><input type="text" id="${prefix}-lssc-ci95" value="${g('ci95')}" placeholder="예: 93-103" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <div class="text-[11px] font-bold text-slate-700 mb-1.5">2) 영역별 언어지수 및 백분위</div>
+              <table class="w-full text-xs text-center border-collapse min-w-[460px]">
+                <thead>
+                  <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                    <th class="py-1.5 px-2.5 font-bold text-left">영역 구분</th>
+                    <th class="py-1.5 px-2 font-bold">하위검사</th>
+                    <th class="py-1.5 px-2 font-bold">환산점수의 합</th>
+                    <th class="py-1.5 px-2 font-bold">언어지수</th>
+                    <th class="py-1.5 px-2 font-bold">백분위</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200/80">
+                  ${subRows
+                    .map(
+                      (r) => `
+                    <tr>
+                      <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">${r.label}</td>
+                      <td class="p-1"><input type="text" id="${prefix}-lssc-${r.key}-sub" value="${escapeHtml(l[`${r.key}Sub`] ?? r.defSub)}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center text-slate-600" /></td>
+                      <td class="p-1"><input type="text" id="${prefix}-lssc-${r.key}-scaled" value="${g(`${r.key}Scaled`)}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                      <td class="p-1"><input type="text" id="${prefix}-lssc-${r.key}-index" value="${g(`${r.key}Index`)}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                      <td class="p-1"><input type="text" id="${prefix}-lssc-${r.key}-pct" value="${g(`${r.key}Pct`)}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function readLsscFromDom(prefix) {
+      const g = (id) => (document.getElementById(id)?.value || '').trim();
+      const out = {
+        totScaled: g(`${prefix}-lssc-tot-scaled`),
+        totIndex: g(`${prefix}-lssc-tot-index`),
+        totPct: g(`${prefix}-lssc-tot-pct`),
+        ci90: g(`${prefix}-lssc-ci90`),
+        ci95: g(`${prefix}-lssc-ci95`),
+      };
+      ['rec', 'exp', 'sem', 'syn', 'prag', 'mem'].forEach((k) => {
+        out[`${k}Sub`] = g(`${prefix}-lssc-${k}-sub`);
+        out[`${k}Scaled`] = g(`${prefix}-lssc-${k}-scaled`);
+        out[`${k}Index`] = g(`${prefix}-lssc-${k}-index`);
+        out[`${k}Pct`] = g(`${prefix}-lssc-${k}-pct`);
+      });
+      return out;
+    }
+
+    // 3. REVT (수용·표현 어휘력 검사)
+    function renderRevtTableHtml(prefix, revtObj) {
+      const r = revtObj || {};
+      const g = (k) => escapeHtml(r[k] ?? '');
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">REVT (수용·표현 어휘력 검사)</span>
+            <span class="text-[11px] text-slate-500">원점수 · 등가연령 · 백분위 · 표준편차 · 기초선/최고한계선</span>
+          </div>
+          <div class="p-3 overflow-x-auto">
+            <table class="w-full text-xs text-center border-collapse min-w-[540px]">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                  <th class="py-2 px-2.5 font-bold text-left">영역</th>
+                  <th class="py-2 px-2 font-bold">원점수</th>
+                  <th class="py-2 px-2 font-bold">등가연령</th>
+                  <th class="py-2 px-2 font-bold">백분위</th>
+                  <th class="py-2 px-2 font-bold">표준편차</th>
+                  <th class="py-2 px-2 font-bold">기초선</th>
+                  <th class="py-2 px-2 font-bold">최고 한계선</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200/80">
+                <tr>
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">수용어휘력</td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-rec-raw" value="${g('recRaw')}" placeholder="예: 84점" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-rec-age" value="${g('recAge')}" placeholder="예: 103개월(8;6-8;11)" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-rec-pct" value="${g('recPct')}" placeholder="예: <10%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-rec-sd" value="${g('recSd')}" placeholder="예: -1 ~ -2SD" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-rec-base" value="${g('recBase')}" placeholder="예: 57번" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-rec-ceil" value="${g('recCeil')}" placeholder="예: 95번" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+                <tr>
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">표현어휘력</td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-exp-raw" value="${g('expRaw')}" placeholder="예: 99점" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-exp-age" value="${g('expAge')}" placeholder="예: 119개월(9;6-9;11)" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-exp-pct" value="${g('expPct')}" placeholder="예: 20%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-exp-sd" value="${g('expSd')}" placeholder="예: 0 ~ -1SD" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-exp-base" value="${g('expBase')}" placeholder="예: 82번" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-revt-exp-ceil" value="${g('expCeil')}" placeholder="예: 113번" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function readRevtFromDom(prefix) {
+      const g = (id) => (document.getElementById(id)?.value || '').trim();
+      return {
+        recRaw: g(`${prefix}-revt-rec-raw`),
+        recAge: g(`${prefix}-revt-rec-age`),
+        recPct: g(`${prefix}-revt-rec-pct`),
+        recSd: g(`${prefix}-revt-rec-sd`),
+        recBase: g(`${prefix}-revt-rec-base`),
+        recCeil: g(`${prefix}-revt-rec-ceil`),
+        expRaw: g(`${prefix}-revt-exp-raw`),
+        expAge: g(`${prefix}-revt-exp-age`),
+        expPct: g(`${prefix}-revt-exp-pct`),
+        expSd: g(`${prefix}-revt-exp-sd`),
+        expBase: g(`${prefix}-revt-exp-base`),
+        expCeil: g(`${prefix}-revt-exp-ceil`),
+      };
+    }
+
+    // 4. KOSECT (구문의미이해력검사)
+    function renderKosectTableHtml(prefix, kosectObj) {
+      const k = kosectObj || {};
+      const g = (key) => escapeHtml(k[key] ?? '');
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">KOSECT (구문의미이해력검사)</span>
+            <span class="text-[11px] text-slate-500">원점수 · 백분위수 · 또래 집단 평균 및 표준편차</span>
+          </div>
+          <div class="p-3 overflow-x-auto">
+            <table class="w-full text-xs text-center border-collapse min-w-[500px]">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                  <th class="py-2 px-2 font-bold">원점수</th>
+                  <th class="py-2 px-2 font-bold">백분위수 규준</th>
+                  <th class="py-2 px-2 font-bold">백분위수 결과</th>
+                  <th class="py-2 px-2 font-bold">또래집단 규준</th>
+                  <th class="py-2 px-2 font-bold">평균</th>
+                  <th class="py-2 px-2 font-bold">표준편차</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="p-1"><input type="text" id="${prefix}-kosect-raw" value="${g('rawScore')}" placeholder="예: 17 점" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-kosect-pct-norm" value="${g('pctNorm')}" placeholder="예: 연령규준 (6세 전반 남아)" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-kosect-pct-val" value="${g('pctVal')}" placeholder="예: 8 퍼센타일" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-kosect-peer-norm" value="${g('peerNorm')}" placeholder="예: 연령규준 (6세 전체)" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-kosect-mean" value="${g('mean')}" placeholder="예: 32" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-kosect-sd" value="${g('sd')}" placeholder="예: 10" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function readKosectFromDom(prefix) {
+      const g = (id) => (document.getElementById(id)?.value || '').trim();
+      return {
+        rawScore: g(`${prefix}-kosect-raw`),
+        pctNorm: g(`${prefix}-kosect-pct-norm`),
+        pctVal: g(`${prefix}-kosect-pct-val`),
+        peerNorm: g(`${prefix}-kosect-peer-norm`),
+        mean: g(`${prefix}-kosect-mean`),
+        sd: g(`${prefix}-kosect-sd`),
+      };
+    }
+
+    // 5. TOPS (언어문제해결력검사)
+    function renderTopsTableHtml(prefix, topsObj) {
+      const t = topsObj || {};
+      const g = (k) => escapeHtml(t[k] ?? '');
+      const rows = [
+        { key: 'cause', label: '원인이유', phRaw: '예: 9점', phPct: '예: 6-8', phSd: '예: -1 ~ -2SD' },
+        { key: 'sol', label: '해결추론', phRaw: '예: 12점', phPct: '예: 13-18', phSd: '예: -1 ~ -2SD' },
+        { key: 'clue', label: '단서추측', phRaw: '예: 11점', phPct: '예: 40-47', phSd: '예: 0 ~ -1SD' },
+        { key: 'tot', label: '총점', phRaw: '예: 32점', phPct: '예: 14-15', phSd: '예: -1 ~ -2SD', isTotal: true },
+      ];
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">TOPS (언어문제해결력검사)</span>
+            <span class="text-[11px] text-slate-500">원점수 · %ile · 표준편차(SD)</span>
+          </div>
+          <div class="p-3 overflow-x-auto">
+            <table class="w-full text-xs text-center border-collapse min-w-[440px]">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                  <th class="py-2 px-2.5 font-bold text-left">영역</th>
+                  <th class="py-2 px-2 font-bold">원점수</th>
+                  <th class="py-2 px-2 font-bold">%ile</th>
+                  <th class="py-2 px-2 font-bold">표준편차(SD)</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200/80">
+                ${rows
+                  .map(
+                    (r) => `
+                  <tr class="${r.isTotal ? 'bg-slate-50/60' : ''}">
+                    <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">${r.label}</td>
+                    <td class="p-1"><input type="text" id="${prefix}-tops-${r.key}-raw" value="${g(`${r.key}Raw`)}" placeholder="${r.phRaw}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    <td class="p-1"><input type="text" id="${prefix}-tops-${r.key}-pct" value="${g(`${r.key}Pct`)}" placeholder="${r.phPct}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                    <td class="p-1"><input type="text" id="${prefix}-tops-${r.key}-sd" value="${g(`${r.key}Sd`)}" placeholder="${r.phSd}" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function readTopsFromDom(prefix) {
+      const g = (id) => (document.getElementById(id)?.value || '').trim();
+      const out = {};
+      ['cause', 'sol', 'clue', 'tot'].forEach((k) => {
+        out[`${k}Raw`] = g(`${prefix}-tops-${k}-raw`);
+        out[`${k}Pct`] = g(`${prefix}-tops-${k}-pct`);
+        out[`${k}Sd`] = g(`${prefix}-tops-${k}-sd`);
+      });
+      return out;
+    }
+
+    // 6. Fey (1986) 의사소통 유형 평가
+    function getFeyTypeClassification(assertVal, respVal) {
+      if (assertVal === '+' && respVal === '+') return { code: 'active', label: '적극형 (Active)', desc: '주장하기(+) · 반응하기(+)' };
+      if (assertVal === '+' && respVal === '-') return { code: 'non-communicator', label: '자기주장형 (Non-communicator)', desc: '주장하기(+) · 반응하기(-)' };
+      if (assertVal === '-' && respVal === '+') return { code: 'passive', label: '소극형 (Passive)', desc: '주장하기(-) · 반응하기(+)' };
+      return { code: 'inactive', label: '무응답형 (Inactive)', desc: '주장하기(-) · 반응하기(-)' };
+    }
+
+    function renderFeyCardHtml(prefix, feyObj) {
+      const f = feyObj || {};
+      const assertVal = f.assertiveness === '-' ? '-' : '+';
+      const respVal = f.responsiveness === '-' ? '-' : '+';
+      const cls = getFeyTypeClassification(assertVal, respVal);
+      const cellClass = (a, r) =>
+        assertVal === a && respVal === r
+          ? 'bg-brand-600 text-white font-extrabold ring-2 ring-brand-300'
+          : 'bg-slate-50 text-slate-600 hover:bg-slate-100';
+
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">의사소통 유형 평가 (Fey, 1986)</span>
+            <span id="${prefix}-fey-badge" class="text-xs font-extrabold text-brand-700">${escapeHtml(cls.label)}</span>
+          </div>
+          <div class="p-3.5 space-y-3">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div class="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between">
+                <span class="font-bold text-slate-700">주장하기 (Assertiveness)</span>
+                <select id="${prefix}-fey-assert" onchange="updateFeyPreview('${prefix}')" class="px-2.5 py-1 border border-slate-200 rounded-lg font-bold bg-white">
+                  <option value="+" ${assertVal === '+' ? 'selected' : ''}>+ (높음)</option>
+                  <option value="-" ${assertVal === '-' ? 'selected' : ''}>- (낮음)</option>
+                </select>
+              </div>
+              <div class="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between">
+                <span class="font-bold text-slate-700">반응하기 (Responsiveness)</span>
+                <select id="${prefix}-fey-resp" onchange="updateFeyPreview('${prefix}')" class="px-2.5 py-1 border border-slate-200 rounded-lg font-bold bg-white">
+                  <option value="+" ${respVal === '+' ? 'selected' : ''}>+ (높음)</option>
+                  <option value="-" ${respVal === '-' ? 'selected' : ''}>- (낮음)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs text-center border-collapse border border-slate-200 min-w-[380px]">
+                <thead>
+                  <tr class="bg-slate-100 text-slate-700">
+                    <th class="py-1.5 px-2 border border-slate-200">반응하기 \ 주장하기</th>
+                    <th class="py-1.5 px-2 border border-slate-200">주장하기 (+)</th>
+                    <th class="py-1.5 px-2 border border-slate-200">주장하기 (-)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th class="py-2 px-2 bg-slate-50 border border-slate-200 font-bold">반응하기 (+)</th>
+                    <td id="${prefix}-fey-cell-pp" onclick="selectFeyMatrix('${prefix}', '+', '+')" class="py-2 px-2 border border-slate-200 cursor-pointer transition ${cellClass('+', '+')}">적극형 (Active)</td>
+                    <td id="${prefix}-fey-cell-mp" onclick="selectFeyMatrix('${prefix}', '-', '+')" class="py-2 px-2 border border-slate-200 cursor-pointer transition ${cellClass('-', '+')}">소극형 (Passive)</td>
+                  </tr>
+                  <tr>
+                    <th class="py-2 px-2 bg-slate-50 border border-slate-200 font-bold">반응하기 (-)</th>
+                    <td id="${prefix}-fey-cell-pm" onclick="selectFeyMatrix('${prefix}', '+', '-')" class="py-2 px-2 border border-slate-200 cursor-pointer transition ${cellClass('+', '-')}">자기주장형 (Non-communicator)</td>
+                    <td id="${prefix}-fey-cell-mm" onclick="selectFeyMatrix('${prefix}', '-', '-')" class="py-2 px-2 border border-slate-200 cursor-pointer transition ${cellClass('-', '-')}">무응답형 (Inactive)</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <input type="text" id="${prefix}-fey-note" value="${escapeHtml(f.note ?? '')}" placeholder="의사소통 행동 관찰 메모 (예: 질문에는 잘 반응하나 자발적 화제 개시가 적음)" class="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg" />
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function selectFeyMatrix(prefix, assertVal, respVal) {
+      const aEl = document.getElementById(`${prefix}-fey-assert`);
+      const rEl = document.getElementById(`${prefix}-fey-resp`);
+      if (aEl) aEl.value = assertVal;
+      if (rEl) rEl.value = respVal;
+      updateFeyPreview(prefix);
+    }
+
+    function updateFeyPreview(prefix) {
+      const a = document.getElementById(`${prefix}-fey-assert`)?.value || '+';
+      const r = document.getElementById(`${prefix}-fey-resp`)?.value || '+';
+      const cls = getFeyTypeClassification(a, r);
+      const badge = document.getElementById(`${prefix}-fey-badge`);
+      if (badge) badge.textContent = cls.label;
+
+      const combos = [
+        { id: 'pp', a: '+', r: '+' },
+        { id: 'mp', a: '-', r: '+' },
+        { id: 'pm', a: '+', r: '-' },
+        { id: 'mm', a: '-', r: '-' },
+      ];
+      combos.forEach((c) => {
+        const el = document.getElementById(`${prefix}-fey-cell-${c.id}`);
+        if (!el) return;
+        const active = c.a === a && c.r === r;
+        el.className = `py-2 px-2 border border-slate-200 cursor-pointer transition ${
+          active ? 'bg-brand-600 text-white font-extrabold ring-2 ring-brand-300' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
+        }`;
+      });
+    }
+
+    function readFeyFromDom(prefix) {
+      const assertiveness = document.getElementById(`${prefix}-fey-assert`)?.value || '+';
+      const responsiveness = document.getElementById(`${prefix}-fey-resp`)?.value || '+';
+      const cls = getFeyTypeClassification(assertiveness, responsiveness);
+      return {
+        assertiveness,
+        responsiveness,
+        typeCode: cls.code,
+        typeLabel: cls.label,
+        note: (document.getElementById(`${prefix}-fey-note`)?.value || '').trim(),
+      };
+    }
+
+    function readPragmaticsFromDom(prefix) {
+      const out = {};
+      document.querySelectorAll(`button[data-prag-prefix="${prefix}"]`).forEach((btn) => {
+        const num = btn.getAttribute('data-prag-num');
+        const val = btn.getAttribute('data-prag-val');
+        if (num) out[num] = val === '+' ? '+' : '-';
+      });
+      return out;
+    }
+
+    function renderAllAssessmentSectionsHtml(prefix, evalObj, prevPragObj = null) {
+      const selected = getEnabledToolsList(evalObj);
+      const wrap = (toolKey, innerHtml) =>
+        `<div id="${prefix}-tool-section-${toolKey}" class="${selected.includes(toolKey) ? '' : 'hidden'}">${innerHtml}</div>`;
+
+      return `
+        ${renderToolSelectorBarHtml(prefix, selected)}
+        <div class="space-y-4">
+          ${wrap('selsi', renderSelsiTableHtml(prefix, evalObj?.selsi))}
+          ${wrap('pres', renderPresTableHtml(prefix, evalObj?.pres))}
+          ${wrap('lssc', renderLsscTableHtml(prefix, evalObj?.lssc))}
+          ${wrap('revt', renderRevtTableHtml(prefix, evalObj?.revt))}
+          ${wrap('kosect', renderKosectTableHtml(prefix, evalObj?.kosect))}
+          ${wrap('tops', renderTopsTableHtml(prefix, evalObj?.tops))}
+          ${wrap('fey', renderFeyCardHtml(prefix, evalObj?.fey))}
+          ${wrap('pragmatics', renderPragmaticsGridHtml(prefix, evalObj?.pragmatics, prevPragObj))}
+        </div>
+      `;
+    }
+
+    function renderInitialEvalTab(child) {
+      const ie = child.initialEval || {};
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h3 class="text-base font-extrabold text-slate-900">${escapeHtml(child.name)} · 초기 평가서</h3>
+              <p class="text-xs text-slate-500 mt-0.5">아동별 실시한 검사 도구를 선택하고 평가 결과를 기록하세요.</p>
+            </div>
+            <button type="button" onclick="saveInitialEvalForm('${child.id}')" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-2xs cursor-pointer">초기 평가서 저장</button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">평가일</label>
+              <input type="date" id="init-eval-date" value="${escapeHtml(ie.evalDate || '')}" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+            </div>
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">평가 시 연령</label>
+              <input type="text" id="init-eval-age" value="${escapeHtml(ie.ageAtEval || calculateShortAge(child.dob))}" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+            </div>
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">평가자</label>
+              <input type="text" id="init-eval-evaluator" value="${escapeHtml(ie.evaluator || child.therapist || '최일란 언어재활사')}" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+            </div>
+          </div>
+
+          ${renderAllAssessmentSectionsHtml('init', ie)}
+
+          <div class="space-y-1.5 text-xs">
+            <label class="block font-bold text-slate-700">종합 평가 소견 및 권고사항</label>
+            <textarea id="init-eval-summary" rows="3" placeholder="초기 평가 종합 소견을 입력하세요..." class="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl">${escapeHtml(ie.summary || '')}</textarea>
+          </div>
+        </div>
+      `;
+    }
+
+    async function saveInitialEvalForm(childId) {
+      const ch = appState.children.find((c) => c.id === childId);
+      if (!ch) return;
+      ch.initialEval = {
+        evalDate: document.getElementById('init-eval-date')?.value || '',
+        ageAtEval: (document.getElementById('init-eval-age')?.value || '').trim(),
+        evaluator: (document.getElementById('init-eval-evaluator')?.value || '').trim(),
+        selectedTools: readSelectedToolsFromDom('init'),
+        selsi: readSelsiFromDom('init'),
+        pres: readPresFromDom('init'),
+        lssc: readLsscFromDom('init'),
+        revt: readRevtFromDom('init'),
+        kosect: readKosectFromDom('init'),
+        tops: readTopsFromDom('init'),
+        fey: readFeyFromDom('init'),
+        pragmatics: readPragmaticsFromDom('init'),
+        summary: (document.getElementById('init-eval-summary')?.value || '').trim(),
+      };
+      await saveUnifiedData();
+      showToast(`${ch.name} 아동의 초기 평가서가 저장되었습니다.`);
+    }
+
+    function renderIepTab(child) {
+      const goals = Array.isArray(child.iepGoals) ? child.iepGoals : [];
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-4">
+          <h3 class="text-base font-extrabold text-slate-900">${escapeHtml(child.name)} · 개별화치료계획 (IEP)</h3>
+          ${
+            goals.length === 0
+              ? '<p class="text-xs text-slate-400">등록된 IEP 목표가 없습니다.</p>'
+              : `<div class="space-y-2.5">${goals
+                  .map(
+                    (g) => `<div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 text-xs">
+                      <div class="font-bold text-brand-800">${escapeHtml(g.area || '목표 영역')} · <span class="text-slate-500">${escapeHtml(g.status || '진행중')}</span></div>
+                      <div class="text-slate-800 mt-1">${escapeHtml(g.goal || '')}</div>
+                    </div>`
+                  )
+                  .join('')}</div>`
+          }
+        </div>
+      `;
+    }
+
+    function renderEvaluationsTab(child) {
+      const stages = [
+        { key: 'mid1', label: '1차 중간평가' },
+        { key: 'mid2', label: '2차 중간평가' },
+        { key: 'mid3', label: '3차 중간평가' },
+        { key: 'final', label: '종결평가' },
+      ];
+      const stageKey = appState.activeEvalStage || 'mid1';
+      const evals = child.evaluations || {};
+      const curEval = evals[stageKey] || {
+        selectedTools: getEnabledToolsList(child.initialEval),
+      };
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h3 class="text-base font-extrabold text-slate-900">${escapeHtml(child.name)} · 중간 · 종결 평가</h3>
+              <p class="text-xs text-slate-500 mt-0.5">평가 차수별로 실시한 검사 도구를 선택해 기록하고 이전 평가와 비교합니다.</p>
+            </div>
+            <button type="button" onclick="saveStageEvalForm('${child.id}', '${stageKey}')" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-2xs cursor-pointer">평가 기록 저장</button>
+          </div>
+
+          <div class="flex flex-wrap gap-1.5">
+            ${stages
+              .map(
+                (st) => `<button type="button" onclick="appState.activeEvalStage='${st.key}'; renderWorkspace();" class="px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                  stageKey === st.key ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }">${st.label}</button>`
+              )
+              .join('')}
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">평가일</label>
+              <input type="date" id="stage-eval-date" value="${escapeHtml(curEval.evalDate || '')}" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+            </div>
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">평가자</label>
+              <input type="text" id="stage-eval-evaluator" value="${escapeHtml(curEval.evaluator || child.therapist || '최일란 언어재활사')}" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+            </div>
+          </div>
+
+          ${renderAllAssessmentSectionsHtml('stage', curEval, child.initialEval?.pragmatics || null)}
+
+          <div class="space-y-1.5 text-xs">
+            <label class="block font-bold text-slate-700">진전도 요약 및 향후 치료 방향</label>
+            <textarea id="stage-eval-summary" rows="3" placeholder="중간/종결 평가 요약 소견을 입력하세요..." class="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl">${escapeHtml(curEval.summary || '')}</textarea>
+          </div>
+        </div>
+      `;
+    }
+
+    async function saveStageEvalForm(childId, stageKey) {
+      const ch = appState.children.find((c) => c.id === childId);
+      if (!ch) return;
+      if (!ch.evaluations || typeof ch.evaluations !== 'object') ch.evaluations = {};
+      ch.evaluations[stageKey] = {
+        evalDate: document.getElementById('stage-eval-date')?.value || '',
+        evaluator: (document.getElementById('stage-eval-evaluator')?.value || '').trim(),
+        selectedTools: readSelectedToolsFromDom('stage'),
+        selsi: readSelsiFromDom('stage'),
+        pres: readPresFromDom('stage'),
+        lssc: readLsscFromDom('stage'),
+        revt: readRevtFromDom('stage'),
+        kosect: readKosectFromDom('stage'),
+        tops: readTopsFromDom('stage'),
+        fey: readFeyFromDom('stage'),
+        pragmatics: readPragmaticsFromDom('stage'),
+        summary: (document.getElementById('stage-eval-summary')?.value || '').trim(),
+      };
+      await saveUnifiedData();
+      showToast(`${ch.name} 아동의 평가 기록이 저장되었습니다.`);
+    }
+
+    function renderDailyNotesTab(child) {
+      const notes = Array.isArray(child.notes) ? child.notes : [];
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-4">
+          <h3 class="text-base font-extrabold text-slate-900">${escapeHtml(child.name)} · 프로그레스 노트</h3>
+          ${
+            notes.length === 0
+              ? '<p class="text-xs text-slate-400">작성된 치료 일지가 없습니다.</p>'
+              : `<div class="space-y-2.5">${notes
+                  .map(
+                    (n) => `<div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 text-xs">
+                      <div class="font-bold text-slate-800">${escapeHtml(n.date || '')} ${escapeHtml(n.time || '')}</div>
+                      <div class="text-slate-700 mt-1">${escapeHtml(n.content || n.summary || '')}</div>
+                    </div>`
+                  )
+                  .join('')}</div>`
+          }
+        </div>
+      `;
+    }
+
+    function updateRegisteredChildrenDatalist() {
+      let dl = document.getElementById('registeredChildrenDatalist');
+      if (!dl) {
+        dl = document.createElement('datalist');
+        dl.id = 'registeredChildrenDatalist';
+        document.body.appendChild(dl);
+      }
+      dl.innerHTML = (appState.children || [])
+        .map((c) => `<option value="${escapeHtml(c.name)}"></option>`)
+        .join('');
+    }
+
+    function toggleMobileSidebar(open) {
+      const sb = document.getElementById('sidebar');
+      const bd = document.getElementById('sidebar-backdrop');
+      if (!sb || !bd) return;
+      if (open) {
+        sb.classList.remove('-translate-x-full');
+        bd.classList.remove('hidden');
+      } else {
+        sb.classList.add('-translate-x-full');
+        bd.classList.add('hidden');
+      }
+    }
+
+    function renderChildList() {
+      const container = document.getElementById('child-list-container');
+      const badge = document.getElementById('navChildCountBadge');
+      if (badge) badge.textContent = String((appState.children || []).length);
+      if (!container) return;
+
+      const q = (document.getElementById('child-search-input')?.value || '').trim().toLowerCase();
+      const filtered = (appState.children || []).filter((c) => {
+        if (!q) return true;
+        return (
+          (c.name || '').toLowerCase().includes(q) ||
+          (c.regNumber || '').toLowerCase().includes(q) ||
+          (c.disabilityType || '').toLowerCase().includes(q) ||
+          (c.phone || '').toLowerCase().includes(q)
+        );
+      });
+
+      if (filtered.length === 0) {
+        container.innerHTML = '<p class="text-xs text-slate-400 text-center py-8">일치하는 아동이 없습니다.</p>';
+        return;
+      }
+
+      container.innerHTML = filtered
+        .map((c) => {
+          const isSelected = c.id === appState.selectedChildId;
+          return `
+            <button type="button" onclick="selectChild('${c.id}')" class="w-full text-left p-3 rounded-xl border transition flex items-center justify-between gap-2 cursor-pointer ${
+              isSelected
+                ? 'bg-brand-50/90 border-brand-400 text-brand-950 shadow-2xs'
+                : 'bg-white border-slate-200/80 hover:bg-slate-50 text-slate-800'
+            }">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  <span class="font-bold text-sm truncate">${escapeHtml(c.name)}</span>
+                  <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">${escapeHtml(c.gender || '')}</span>
+                </div>
+                <div class="text-[11px] text-slate-500 truncate mt-0.5">${escapeHtml(c.disabilityType || '장애유형 미기재')} · ${escapeHtml(calculateShortAge(c.dob))}</div>
+              </div>
+              <span class="text-[11px] font-semibold text-slate-400 shrink-0">${escapeHtml(c.regNumber || '')}</span>
+            </button>
+          `;
+        })
+        .join('');
+    }
+
+    function selectChild(childId) {
+      appState.selectedChildId = childId;
+      toggleMobileSidebar(false);
+      renderChildList();
+      renderWorkspace();
+    }
+
+    function switchEmrTab(tabKey) {
+      appState.activeTab = tabKey;
+      renderWorkspace();
+    }
+
+    function renderWorkspace() {
+      const ws = document.getElementById('main-workspace');
+      if (!ws) return;
+      const child = getSelectedChild();
+      if (!child) {
+        ws.innerHTML = `
+          <div class="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-500">
+            <p class="text-sm font-bold text-slate-700 mb-2">선택된 아동이 없습니다.</p>
+            <button type="button" onclick="openChildModal()" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs font-bold cursor-pointer">+ 신규 아동 등록</button>
+          </div>
+        `;
+        return;
+      }
+
+      const tabs = [
+        { key: 'profile', label: '기본정보 · 일정' },
+        { key: 'initial', label: '초기 평가서' },
+        { key: 'iep', label: '개별화치료계획(IEP)' },
+        { key: 'evaluations', label: '중간 · 종결 평가' },
+        { key: 'notes', label: '프로그레스 노트' },
+      ];
+
+      let bodyHtml = '';
+      if (appState.activeTab === 'initial') {
+        bodyHtml = renderInitialEvalTab(child);
+      } else if (appState.activeTab === 'iep') {
+        bodyHtml = renderIepTab(child);
+      } else if (appState.activeTab === 'evaluations') {
+        bodyHtml = renderEvaluationsTab(child);
+      } else if (appState.activeTab === 'notes') {
+        bodyHtml = renderDailyNotesTab(child);
+      } else {
+        const sc = child.schedule || {};
+        bodyHtml = `
+          <div class="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-lg font-bold text-slate-900">${escapeHtml(child.name)} <span class="text-xs font-semibold text-slate-500">(${escapeHtml(child.regNumber || '등록번호 미기재')})</span></h3>
+                <p class="text-xs text-slate-500 mt-0.5">${escapeHtml(child.gender || '')} · 생년월일 ${escapeHtml(child.dob || '-')} (${escapeHtml(calculateShortAge(child.dob))}) · ${escapeHtml(child.disabilityType || '')} (${escapeHtml(child.severity || '')})</p>
+              </div>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="openChildModal('${child.id}')" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer">정보 수정</button>
+                <button type="button" onclick="confirmDeleteChild('${child.id}')" class="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold cursor-pointer">삭제</button>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-slate-400 font-semibold">보호자 연락처</div>
+                <div class="text-sm font-bold text-slate-800 mt-1">${escapeHtml(child.phone || '-')}</div>
+              </div>
+              <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-slate-400 font-semibold">담당 치료사</div>
+                <div class="text-sm font-bold text-slate-800 mt-1">${escapeHtml(child.therapist || '최일란 언어재활사')}</div>
+              </div>
+              <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-slate-400 font-semibold">치료 기간</div>
+                <div class="text-sm font-bold text-slate-800 mt-1">${escapeHtml(sc.startDate || '-')} ~ ${escapeHtml(sc.endDate || '-')}</div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      ws.innerHTML = `
+        <div class="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+          <div class="flex flex-wrap gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-2xs no-print">
+            ${tabs
+              .map(
+                (t) => `<button type="button" onclick="switchEmrTab('${t.key}')" class="px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                  appState.activeTab === t.key ? 'bg-brand-600 text-white shadow-2xs' : 'text-slate-600 hover:bg-slate-100'
+                }">${t.label}</button>`
+              )
+              .join('')}
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function renderSelsiTableHtml(prefix, selsiObj) {
+      const s = selsiObj || {};
+      const g = (k) => escapeHtml(s[k] ?? '');
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">SELSI (수용·표현언어발달척도)</span>
+            <span class="text-[11px] text-slate-500">원점수 · 등가연령 · 백분위</span>
+          </div>
+          <div class="p-3 overflow-x-auto">
+            <table class="w-full text-xs text-center border-collapse min-w-[460px]">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
+                  <th class="py-2 px-2.5 font-bold text-left">영역</th>
+                  <th class="py-2 px-2 font-bold">원점수</th>
+                  <th class="py-2 px-2 font-bold">등가연령</th>
+                  <th class="py-2 px-2 font-bold">백분위</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200/80">
+                <tr>
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">수용언어</td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-rec-raw" value="${g('receptiveRaw')}" placeholder="예: 28" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-rec-age" value="${g('receptiveAge')}" placeholder="예: 36개월" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-rec-pct" value="${g('receptivePct')}" placeholder="예: 25%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+                <tr>
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">표현언어</td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-exp-raw" value="${g('expressiveRaw')}" placeholder="예: 24" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-exp-age" value="${g('expressiveAge')}" placeholder="예: 30개월" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-exp-pct" value="${g('expressivePct')}" placeholder="예: 16%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+                <tr class="bg-slate-50/60">
+                  <td class="py-1.5 px-2.5 font-bold text-left text-slate-800">통합언어</td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-tot-raw" value="${g('totalRaw')}" placeholder="예: 52" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-tot-age" value="${g('totalAge')}" placeholder="예: 33개월" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                  <td class="p-1"><input type="text" id="${prefix}-selsi-tot-pct" value="${g('totalPct')}" placeholder="예: 20%ile" class="w-full px-2 py-1 border border-slate-200 rounded-lg text-center" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function readSelsiFromDom(prefix) {
+      const g = (id) => (document.getElementById(id)?.value || '').trim();
+      return {
+        receptiveRaw: g(`${prefix}-selsi-rec-raw`),
+        receptiveAge: g(`${prefix}-selsi-rec-age`),
+        receptivePct: g(`${prefix}-selsi-rec-pct`),
+        expressiveRaw: g(`${prefix}-selsi-exp-raw`),
+        expressiveAge: g(`${prefix}-selsi-exp-age`),
+        expressivePct: g(`${prefix}-selsi-exp-pct`),
+        totalRaw: g(`${prefix}-selsi-tot-raw`),
+        totalAge: g(`${prefix}-selsi-tot-age`),
+        totalPct: g(`${prefix}-selsi-tot-pct`),
+      };
+    }
+
+    function renderPragmaticsGridHtml(prefix, pragObj, prevPragObj = null) {
+      const p = pragObj || {};
+      return `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-4 py-2.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-800">기능적 언어행동 (Pragmatics · 25개 항목)</span>
+            <span class="text-[11px] text-slate-500">클릭하여 + / - 전환</span>
+          </div>
+          <div class="p-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+            ${PRAGMATICS_ITEMS.map((item) => {
+              const curVal = p[item.num] === '+' ? '+' : '-';
+              const prevVal = prevPragObj ? (prevPragObj[item.num] === '+' ? '+' : '-') : null;
+              const isPlus = curVal === '+';
+              return `
+                <div class="p-2 rounded-lg border border-slate-200/80 flex items-center justify-between gap-2 text-xs bg-slate-50/40">
+                  <div class="min-w-0">
+                    <span class="font-bold text-slate-700">${item.num}. ${escapeHtml(item.text)}</span>
+                    ${prevVal ? `<span class="ml-1 text-[10px] text-slate-400">(이전 ${prevVal})</span>` : ''}
+                  </div>
+                  <button type="button" data-prag-prefix="${prefix}" data-prag-num="${item.num}" data-prag-val="${curVal}" onclick="togglePragItem(this)" class="w-7 h-7 rounded-lg font-extrabold text-xs shrink-0 cursor-pointer transition ${
+                    isPlus ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
+                  }">${curVal}</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function togglePragItem(btn) {
+      const nextVal = btn.getAttribute('data-prag-val') === '+' ? '-' : '+';
+      btn.setAttribute('data-prag-val', nextVal);
+      btn.textContent = nextVal;
+      btn.className = `w-7 h-7 rounded-lg font-extrabold text-xs shrink-0 cursor-pointer transition ${
+        nextVal === '+' ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
+      }`;
+    }
+
+    function openChildModal(childId = null) {
+      const modal = document.getElementById('child-modal');
+      const titleEl = document.getElementById('child-modal-title');
+      const form = document.getElementById('child-form');
+      if (!modal || !form) return;
+      form.reset();
+      document.getElementById('edit-child-id').value = '';
+
+      if (childId) {
+        const ch = appState.children.find((c) => c.id === childId);
+        if (ch) {
+          titleEl.textContent = '아동 정보 수정';
+          document.getElementById('edit-child-id').value = ch.id;
+          document.getElementById('child-reg-number').value = ch.regNumber || '';
+          document.getElementById('child-name').value = ch.name || '';
+          const gRadio = form.querySelector(`input[name="child-gender"][value="${ch.gender || '남'}"]`);
+          if (gRadio) gRadio.checked = true;
+          document.getElementById('child-dob').value = ch.dob || '';
+          document.getElementById('child-disability-type').value = ch.disabilityType || '';
+          document.getElementById('child-severity').value = ch.severity || '미등록';
+          document.getElementById('child-phone').value = ch.phone || '';
+          document.getElementById('child-therapist').value = ch.therapist || '최일란 언어재활사';
+          document.getElementById('child-start-date').value = ch.schedule?.startDate || '';
+          document.getElementById('child-mid1-date').value = ch.schedule?.mid1Date || '';
+          document.getElementById('child-mid2-date').value = ch.schedule?.mid2Date || '';
+          document.getElementById('child-mid3-date').value = ch.schedule?.mid3Date || '';
+          document.getElementById('child-end-date').value = ch.schedule?.endDate || '';
+        }
+      } else {
+        titleEl.textContent = '신규 아동 등록';
+        document.getElementById('child-therapist').value = '최일란 언어재활사';
+        document.getElementById('child-start-date').value = getTodayISO();
+      }
+      updateModalAgePreview();
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function closeChildModal() {
+      const modal = document.getElementById('child-modal');
+      if (modal) {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+      }
+    }
+
+    function updateModalAgePreview() {
+      const dob = document.getElementById('child-dob')?.value;
+      const preview = document.getElementById('modal-age-preview');
+      if (!preview) return;
+      preview.textContent = dob ? calculateShortAge(dob) : '생년월일을 선택하세요';
+    }
+
+    function addMonthsToDateStr(dateStr, monthsToAdd) {
+      if (!dateStr) return '';
+      const d = parseDateStr(dateStr);
+      d.setMonth(d.getMonth() + monthsToAdd);
+      return formatDateStr(d);
+    }
+
+    function autoFillScheduleDates() {
+      const start = document.getElementById('child-start-date')?.value;
+      if (!start) return;
+      document.getElementById('child-mid1-date').value = addMonthsToDateStr(start, 6);
+      document.getElementById('child-mid2-date').value = addMonthsToDateStr(start, 12);
+      document.getElementById('child-mid3-date').value = addMonthsToDateStr(start, 18);
+      document.getElementById('child-end-date').value = addMonthsToDateStr(start, 24);
+    }
+
+    function saveChildForm(e) {
+      e.preventDefault();
+      const editId = document.getElementById('edit-child-id').value;
+      const name = document.getElementById('child-name').value.trim();
+      const dob = document.getElementById('child-dob').value;
+      const disabilityType = document.getElementById('child-disability-type').value.trim();
+      if (!name || !dob || !disabilityType) return;
+
+      const gender = document.querySelector('input[name="child-gender"]:checked')?.value || '남';
+      const payload = {
+        regNumber: document.getElementById('child-reg-number').value.trim(),
+        name,
+        gender,
+        dob,
+        disabilityType,
+        severity: document.getElementById('child-severity').value,
+        phone: document.getElementById('child-phone').value.trim(),
+        therapist: document.getElementById('child-therapist').value.trim() || '최일란 언어재활사',
+        schedule: {
+          startDate: document.getElementById('child-start-date').value || '',
+          mid1Date: document.getElementById('child-mid1-date').value || '',
+          mid2Date: document.getElementById('child-mid2-date').value || '',
+          mid3Date: document.getElementById('child-mid3-date').value || '',
+          endDate: document.getElementById('child-end-date').value || '',
+        },
+      };
+
+      if (editId) {
+        const idx = appState.children.findIndex((c) => c.id === editId);
+        if (idx !== -1) {
+          appState.children[idx] = { ...appState.children[idx], ...payload };
+          appState.selectedChildId = editId;
+        }
+      } else {
+        const newChild = {
+          id: 'child-' + Date.now(),
+          ...payload,
+          initialEval: {
+            evalDate: payload.schedule.startDate || getTodayISO(),
+            ageAtEval: calculateShortAge(dob),
+            evaluator: payload.therapist,
+            selectedTools: ['selsi', 'pragmatics'],
+            selsi: {},
+            pragmatics: {},
+          },
+          iepGoals: [],
+          evaluations: {},
+          notes: [],
+        };
+        appState.children.push(newChild);
+        appState.selectedChildId = newChild.id;
+      }
+
+      saveUnifiedData();
+      updateRegisteredChildrenDatalist();
+      renderChildList();
+      renderWorkspace();
+      closeChildModal();
+      showToast('아동 정보가 저장되었습니다.');
+    }
+
+    function confirmDeleteChild(childId) {
+      const ch = appState.children.find((c) => c.id === childId);
+      if (!ch) return;
+      openConfirmModal('아동 차트 삭제', `'${ch.name}' 아동의 모든 치료차트 데이터를 삭제하시겠습니까?`, () => {
+        appState.children = appState.children.filter((c) => c.id !== childId);
+        if (appState.selectedChildId === childId) {
+          appState.selectedChildId = appState.children[0]?.id || null;
+        }
+        saveUnifiedData();
+        updateRegisteredChildrenDatalist();
+        renderChildList();
+        renderWorkspace();
+        showToast('아동 차트가 삭제되었습니다.');
+      });
+    }
+
+    function resetToDefaultDirectory() {
+      openConfirmModal('기본 명단 초기화', '기본 16명 아동 명단 및 초기 데이터로 되돌리시겠습니까?', () => {
+        appState.children = buildDefaultChildrenData();
+        appState.selectedChildId = appState.children[0]?.id || null;
+        saveUnifiedData();
+        updateRegisteredChildrenDatalist();
+        renderChildList();
+        renderWorkspace();
+        showToast('기본 명단으로 초기화되었습니다.');
+      });
+    }
+
+    // =========================================================================
+    // [PART 5] 통합 백업 / 복원 / GitHub 스냅샷 복사
+    // =========================================================================
+    async function copyGitHubSeedCode() {
+      try {
+        if (!activeCryptoKey || !activeCryptoSaltB64) {
+          showToast('로그인 상태에서만 암호화 코드를 복사할 수 있습니다.', 'error');
+          return;
+        }
+        const envelope = await encryptUnifiedPayload(
+          { children: appState.children, schedule: scheduleState },
+          activeCryptoKey,
+          activeCryptoSaltB64,
+          activePasswordVerifierB64
+        );
+        const snippet = `const EMBEDDED_ENCRYPTED_SNAPSHOT = ${JSON.stringify(envelope, null, 2)};`;
+        const tempArea = document.createElement('textarea');
+        tempArea.value = snippet;
+        tempArea.style.position = 'fixed';
+        tempArea.style.left = '-9999px';
+        document.body.appendChild(tempArea);
+        tempArea.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(tempArea);
+        if (ok) {
+          showToast('AES-256 암호화된 통합 스냅샷이 복사되었습니다!');
+        } else {
+          showToast('클립보드 복사에 실패했습니다. 통합백업 버튼을 이용해 주세요.', 'error');
+        }
+      } catch (e) {
+        showToast('암호화 코드 생성 중 오류가 발생했습니다.', 'error');
+      }
+    }
+
+    function exportAllUnifiedData() {
+      try {
+        const envelopeStr = localStorage.getItem(UNIFIED_STORAGE_KEY);
+        const dataStr = envelopeStr || JSON.stringify({ children: appState.children, schedule: scheduleState }, null, 2);
+        const blob = new Blob([dataStr], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `KidsCare_통합백업_${getTodayISO()}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast('통합 암호화 백업 파일(.json)이 다운로드되었습니다.');
+      } catch (e) {
+        showToast('백업 파일 생성 중 오류가 발생했습니다.', 'error');
+      }
+    }
+
+    function importAllUnifiedData(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async function (e) {
+        try {
+          const imported = JSON.parse(e.target.result);
+          if (imported && imported.ciphertext && imported.salt && imported.iv) {
+            localStorage.setItem(UNIFIED_STORAGE_KEY, JSON.stringify(imported));
+            lockApplication();
+            showToast('암호화된 통합 백업 파일을 불러왔습니다. 해당 파일의 비밀번호로 로그인해 주세요.', 'info');
+          } else if (imported && Array.isArray(imported.children)) {
+            appState.children = imported.children;
+            if (imported.schedule) scheduleState = normalizeScheduleState(imported.schedule);
+            await saveUnifiedData();
+            bootstrapAfterUnlock();
+            showToast('통합 백업 데이터를 불러왔습니다.');
+          } else if (Array.isArray(imported)) {
+            appState.children = imported;
+            await saveUnifiedData();
+            bootstrapAfterUnlock();
+            showToast(`총 ${imported.length}명의 아동 차트를 불러왔습니다.`);
+          } else {
+            throw new Error('Invalid format');
+          }
+        } catch (err) {
+          showToast('올바른 백업 JSON 파일이 아닙니다.', 'error');
+        }
+        event.target.value = '';
+      };
+      reader.readAsText(file);
+    }
+
+    // =========================================================================
+    // [PART 6] 앱 초기화 부트스트랩
+    // =========================================================================
+    window.addEventListener('DOMContentLoaded', () => {
+      renderTimeAxis();
+      showAuthScreen();
+      if (typeof lucide !== 'undefined' && typeof lucide.createIcons === 'function') {
+        lucide.createIcons();
+      }
+    });
+  </script>
+</head>
+<body class="bg-slate-50 text-slate-900 font-sans antialiased">
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-[90] flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- Auth Overlay (Password Setup & Login) -->
+  <div id="auth-overlay" class="fixed inset-0 z-[70] bg-slate-900/75 backdrop-blur-xs hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-5">
+      <div class="text-center space-y-1">
+        <div class="w-11 h-11 rounded-2xl bg-brand-100 text-brand-700 flex items-center justify-center mx-auto mb-2">
+          <i data-lucide="shield-check" class="w-6 h-6"></i>
+        </div>
+        <h2 id="auth-title" class="text-lg font-extrabold text-slate-900">통합 치료차트 · 스케줄 로그인</h2>
+        <p id="auth-subtitle" class="text-xs text-slate-500">암호화된 데이터를 열람하려면 비밀번호를 입력하세요.</p>
+      </div>
+
+      <!-- Initial Setup Form -->
+      <form id="auth-setup-form" onsubmit="handleAuthSetup(event)" class="hidden space-y-3.5">
+        <div>
+          <label for="setup-pw" class="block text-xs font-bold text-slate-700 mb-1">새 비밀번호 (4자 이상)</label>
+          <input id="setup-pw" type="password" required minlength="4" placeholder="비밀번호 입력" class="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500" />
+        </div>
+        <div>
+          <label for="setup-pw-confirm" class="block text-xs font-bold text-slate-700 mb-1">비밀번호 확인</label>
+          <input id="setup-pw-confirm" type="password" required minlength="4" placeholder="비밀번호 재입력" class="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500" />
+        </div>
+        <div>
+          <label for="setup-sync-id" class="block text-xs font-bold text-slate-700 mb-1">기기연동 코드 (선택 · 영문/숫자)</label>
+          <input id="setup-sync-id" type="text" placeholder="예: clinic2026" class="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500" />
+        </div>
+        <p id="setup-error-msg" class="hidden text-xs font-bold text-rose-600 bg-rose-50 px-3 py-2 rounded-lg"></p>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold transition cursor-pointer">암호화 설정 및 시작</button>
+      </form>
+
+      <!-- Login Form -->
+      <form id="auth-login-form" onsubmit="handleAuthLogin(event)" class="hidden space-y-3.5">
+        <div>
+          <label for="login-pw" class="block text-xs font-bold text-slate-700 mb-1">비밀번호</label>
+          <input id="login-pw" type="password" required placeholder="비밀번호 입력" class="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500" />
+        </div>
+        <div>
+          <label for="login-sync-id" class="block text-xs font-bold text-slate-700 mb-1">기기연동 코드 (선택)</label>
+          <input id="login-sync-id" type="text" placeholder="예: clinic2026" class="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500" />
+        </div>
+        <p id="login-error-msg" class="hidden text-xs font-bold text-rose-600 bg-rose-50 px-3 py-2 rounded-lg"></p>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold transition cursor-pointer">잠금 해제</button>
+        <div class="pt-1 flex items-center justify-between text-[11px] text-slate-500">
+          <button type="button" onclick="openChangePasswordModal()" class="hover:text-slate-800 underline cursor-pointer">비밀번호 변경</button>
+          <button type="button" onclick="confirmFactoryResetAuth()" class="text-rose-600 hover:text-rose-700 underline cursor-pointer">비밀번호 분실 초기화</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Top Navigation Bar -->
+  <header class="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2.5">
+      <button type="button" onclick="toggleMobileSidebar(true)" class="lg:hidden p-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer">
+        <i data-lucide="menu" class="w-4 h-4"></i>
+      </button>
+      <div class="flex items-center gap-1.5 bg-slate-100 p-1 rounded-2xl">
+        <button id="navModuleScheduleBtn" type="button" onclick="switchAppModule('SCHEDULE')" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 bg-indigo-600 text-white shadow-2xs cursor-pointer">
+          <i data-lucide="calendar-days" class="w-4 h-4"></i>
+          <span>치료스케줄</span>
+        </button>
+        <button id="navModuleEmrBtn" type="button" onclick="switchAppModule('EMR')" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition flex items-center gap-1.5 text-slate-600 hover:text-slate-900 cursor-pointer">
+          <i data-lucide="file-text" class="w-4 h-4"></i>
+          <span>치료차트</span>
+          <span id="navChildCountBadge" class="px-1.5 py-0.2 rounded-full text-[11px] bg-brand-100 text-brand-800 font-extrabold">0</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+      <button type="button" onclick="openCloudSyncModal()" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 flex items-center gap-2 cursor-pointer">
+        <span id="cloudSyncDot" class="w-2 h-2 rounded-full bg-slate-400"></span>
+        <span id="cloudSyncLabel">기기연동 설정</span>
+      </button>
+      <button type="button" onclick="exportAllUnifiedData()" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 flex items-center gap-1.5 cursor-pointer">
+        <i data-lucide="download" class="w-3.5 h-3.5"></i>
+        <span>통합백업</span>
+      </button>
+      <label class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 flex items-center gap-1.5 cursor-pointer">
+        <i data-lucide="upload" class="w-3.5 h-3.5"></i>
+        <span>백업불러오기</span>
+        <input type="file" accept="application/json" onchange="importAllUnifiedData(event)" class="hidden" />
+      </label>
+      <button type="button" onclick="lockApplication()" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer">
+        <i data-lucide="lock" class="w-3.5 h-3.5"></i>
+        <span>잠금</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Schedule Module View -->
+  <section id="module-schedule-view" class="max-w-[1440px] mx-auto p-4 sm:p-6 space-y-4">
+    <div class="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+      <div>
+        <h2 id="weekRangeLabel" class="text-base sm:text-lg font-extrabold text-slate-900">2026년 12월 1주차</h2>
+        <p id="weekDateSubLabel" class="text-xs text-slate-500">11/30 (월) ~ 12/04 (금)</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button type="button" onclick="scheduleState.currentWeekMonday = addDays(scheduleState.currentWeekMonday, -7); renderScheduleAll(); saveUnifiedData();" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">이전 주</button>
+        <button type="button" onclick="scheduleState.currentWeekMonday = DEFAULT_BASE_MONDAY; renderScheduleAll(); saveUnifiedData();" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">이번 주</button>
+        <button type="button" onclick="scheduleState.currentWeekMonday = addDays(scheduleState.currentWeekMonday, 7); renderScheduleAll(); saveUnifiedData();" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer">다음 주</button>
+      </div>
+    </div>
+
+    <div class="bg-white rounded-2xl border border-slate-200 overflow-x-auto shadow-2xs">
+      <div class="min-w-[780px]">
+        <div class="grid grid-cols-[64px_1fr] border-b border-slate-200 bg-slate-50/80">
+          <div class="border-r border-slate-200"></div>
+          <div id="dayHeadersContainer" class="grid grid-cols-5"></div>
+        </div>
+        <div class="grid grid-cols-[64px_1fr]" style="height: 972px;">
+          <div id="timeAxisColumn" class="relative border-r border-slate-200 bg-slate-50/40 select-none"></div>
+          <div id="dayColumnsContainer" class="relative grid grid-cols-5 h-full"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- EMR Module View -->
+  <section id="module-emr-view" class="hidden min-h-[calc(100vh-57px)] relative">
+    <div id="sidebar-backdrop" onclick="toggleMobileSidebar(false)" class="fixed inset-0 bg-slate-900/40 z-30 hidden lg:hidden"></div>
+    <div class="flex min-h-[calc(100vh-57px)]">
+      <aside id="sidebar" class="fixed lg:static inset-y-0 left-0 z-30 w-72 sm:w-80 bg-white border-r border-slate-200 flex flex-col shrink-0 transform -translate-x-full lg:translate-x-0 transition-transform duration-200">
+        <div class="p-3.5 border-b border-slate-200 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-extrabold text-slate-800">아동 차트 명단</span>
+            <button type="button" onclick="openChildModal()" class="px-2.5 py-1.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold cursor-pointer">+ 아동 등록</button>
+          </div>
+          <input id="child-search-input" type="text" oninput="renderChildList()" placeholder="이름, 등록번호, 연락처 검색..." class="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500" />
+        </div>
+        <div id="child-list-container" class="flex-1 overflow-y-auto p-3 space-y-2"></div>
+        <div class="p-3 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+          <button type="button" onclick="copyGitHubSeedCode()" class="flex-1 px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 cursor-pointer">암호화 스냅샷 복사</button>
+          <button type="button" onclick="resetToDefaultDirectory()" class="px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-500 cursor-pointer">기본값</button>
+        </div>
+      </aside>
+
+      <main id="main-workspace" class="flex-1 min-w-0 bg-slate-50/60 flex flex-col"></main>
+    </div>
+  </section>
+
+  <!-- Child Registration / Edit Modal -->
+  <div id="child-modal" class="fixed inset-0 z-50 bg-slate-900/60 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-xl rounded-2xl border border-slate-200 shadow-2xl max-h-[90vh] overflow-y-auto p-6 space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+        <h3 id="child-modal-title" class="text-base font-extrabold text-slate-900">신규 아동 등록</h3>
+        <button type="button" onclick="closeChildModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <form id="child-form" onsubmit="saveChildForm(event)" class="space-y-3.5 text-xs">
+        <input id="edit-child-id" type="hidden" />
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="child-reg-number" class="block font-bold text-slate-700 mb-1">등록번호</label>
+            <input id="child-reg-number" type="text" placeholder="예: 2026-017" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <label for="child-name" class="block font-bold text-slate-700 mb-1">아동명 *</label>
+            <input id="child-name" type="text" required placeholder="예: 홍길동" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <span class="block font-bold text-slate-700 mb-1">성별</span>
+            <div class="flex items-center gap-3 py-1.5">
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input type="radio" name="child-gender" value="남" checked /> 남</label>
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input type="radio" name="child-gender" value="여" /> 여</label>
+            </div>
+          </div>
+          <div>
+            <label for="child-dob" class="block font-bold text-slate-700 mb-1">생년월일 *</label>
+            <input id="child-dob" type="date" required onchange="updateModalAgePreview()" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <span class="block font-bold text-slate-700 mb-1">만 연령</span>
+            <div id="modal-age-preview" class="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-700">생년월일을 선택하세요</div>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="child-disability-type" class="block font-bold text-slate-700 mb-1">장애유형 / 주호소 *</label>
+            <input id="child-disability-type" type="text" required placeholder="예: 언어발달지연" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <label for="child-severity" class="block font-bold text-slate-700 mb-1">장애정도</label>
+            <select id="child-severity" class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white">
+              <option value="미등록">미등록</option>
+              <option value="심한 장애">심한 장애</option>
+              <option value="경한 장애">경한 장애</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="child-phone" class="block font-bold text-slate-700 mb-1">보호자 연락처</label>
+            <input id="child-phone" type="text" placeholder="010-0000-0000" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <label for="child-therapist" class="block font-bold text-slate-700 mb-1">담당 치료사</label>
+            <input id="child-therapist" type="text" value="최일란 언어재활사" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-slate-700">치료 및 재평가 일정</span>
+            <button type="button" onclick="autoFillScheduleDates()" class="text-[11px] font-bold text-brand-700 hover:underline cursor-pointer">6개월 단위 자동입력</button>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div><label class="block text-[10px] text-slate-500 mb-0.5">시작일</label><input id="child-start-date" type="date" class="w-full px-2 py-1.5 border border-slate-200 rounded-lg bg-white" /></div>
+            <div><label class="block text-[10px] text-slate-500 mb-0.5">1차 중간</label><input id="child-mid1-date" type="date" class="w-full px-2 py-1.5 border border-slate-200 rounded-lg bg-white" /></div>
+            <div><label class="block text-[10px] text-slate-500 mb-0.5">2차 중간</label><input id="child-mid2-date" type="date" class="w-full px-2 py-1.5 border border-slate-200 rounded-lg bg-white" /></div>
+            <div><label class="block text-[10px] text-slate-500 mb-0.5">3차 중간</label><input id="child-mid3-date" type="date" class="w-full px-2 py-1.5 border border-slate-200 rounded-lg bg-white" /></div>
+            <div><label class="block text-[10px] text-slate-500 mb-0.5">종결일</label><input id="child-end-date" type="date" class="w-full px-2 py-1.5 border border-slate-200 rounded-lg bg-white" /></div>
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeChildModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold cursor-pointer">취소</button>
+          <button type="submit" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold cursor-pointer">저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Cloud Sync Modal -->
+  <div id="cloud-sync-modal" class="fixed inset-0 z-50 bg-slate-900/60 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+        <h3 class="text-base font-extrabold text-slate-900">기기연동 설정</h3>
+        <button type="button" onclick="closeCloudSyncModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <p id="cloud-sync-detail-status" class="text-xs font-semibold text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-200/70">현재 상태: 로컬 단독 모드 (연동 코드 미설정)</p>
+      <form onsubmit="handleSaveCloudSyncSettings(event)" class="space-y-3 text-xs">
+        <div>
+          <label for="modal-sync-id-input" class="block font-bold text-slate-700 mb-1">연동 코드 (영문·숫자)</label>
+          <input id="modal-sync-id-input" type="text" placeholder="예: my_clinic_room_01" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+        </div>
+        <div>
+          <label for="modal-firebase-cfg-input" class="block font-bold text-slate-700 mb-1">Firebase 설정 JSON (선택)</label>
+          <textarea id="modal-firebase-cfg-input" rows="3" placeholder='{"apiKey":"...","projectId":"..."}' class="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono text-[11px]"></textarea>
+        </div>
+        <div class="flex items-center justify-between pt-2">
+          <button type="button" onclick="disconnectCloudSync()" class="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 font-bold hover:bg-rose-50 cursor-pointer">연동 해제</button>
+          <div class="flex gap-2">
+            <button type="button" onclick="closeCloudSyncModal()" class="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold cursor-pointer">닫기</button>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold cursor-pointer">저장 및 동기화</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Change Password Modal -->
+  <div id="change-pw-modal" class="fixed inset-0 z-[80] bg-slate-900/65 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+        <h3 class="text-base font-extrabold text-slate-900">비밀번호 변경</h3>
+        <button type="button" onclick="closeChangePasswordModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <form onsubmit="handleChangePassword(event)" class="space-y-3 text-xs">
+        <div>
+          <label for="cur-pw-input" class="block font-bold text-slate-700 mb-1">현재 비밀번호</label>
+          <input id="cur-pw-input" type="password" required class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+        </div>
+        <div>
+          <label for="new-pw-input" class="block font-bold text-slate-700 mb-1">새 비밀번호 (4자 이상)</label>
+          <input id="new-pw-input" type="password" required minlength="4" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+        </div>
+        <div>
+          <label for="new-pw-confirm-input" class="block font-bold text-slate-700 mb-1">새 비밀번호 확인</label>
+          <input id="new-pw-confirm-input" type="password" required minlength="4" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+        </div>
+        <p id="change-pw-error" class="hidden font-bold text-rose-600 bg-rose-50 px-3 py-2 rounded-lg"></p>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeChangePasswordModal()" class="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold cursor-pointer">취소</button>
+          <button type="submit" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold cursor-pointer">변경 저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm Modal -->
+  <div id="confirm-modal" class="fixed inset-0 z-[85] bg-slate-900/65 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
+      <h3 id="confirm-modal-title" class="text-base font-extrabold text-slate-900">확인</h3>
+      <p id="confirm-modal-msg" class="text-xs text-slate-600 leading-relaxed">진행하시겠습니까?</p>
+      <div class="flex justify-end gap-2 pt-2">
+        <button type="button" onclick="closeConfirmModal()" class="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold cursor-pointer">취소</button>
+        <button id="confirm-modal-yes-btn" type="button" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer">확인</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
