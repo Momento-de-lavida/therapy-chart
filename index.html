@@ -1552,7 +1552,9 @@
 
     function renderChildList() {
       const listEl = document.getElementById('child-sidebar-list');
+      const countEl = document.getElementById('child-list-count-label');
       if (!listEl) return;
+      if (countEl) countEl.textContent = `등록 아동 명단 (${(appState.children || []).length}명)`;
       const q = (document.getElementById('child-search-input')?.value || '').trim().toLowerCase();
       const filtered = (appState.children || []).filter(
         (c) => !q || (c.name || '').toLowerCase().includes(q) || (c.regNumber || '').toLowerCase().includes(q)
@@ -1575,12 +1577,163 @@
         .join('');
     }
 
+    function openChildProfileModal(childId = null) {
+      const modal = document.getElementById('child-profile-modal');
+      const titleEl = document.getElementById('child-profile-modal-title');
+      if (!modal) return;
+      document.getElementById('edit-child-id').value = childId || '';
+
+      if (childId) {
+        const c = (appState.children || []).find((item) => item.id === childId);
+        if (c) {
+          titleEl.textContent = `${c.name} 기본정보 수정`;
+          document.getElementById('cp-reg').value = c.regNumber || '';
+          document.getElementById('cp-name').value = c.name || '';
+          document.getElementById('cp-gender').value = c.gender || '남';
+          document.getElementById('cp-dob').value = c.dob || '';
+          document.getElementById('cp-disability').value = c.disabilityType || '미등록';
+          document.getElementById('cp-severity').value = c.severity || '미등록';
+          document.getElementById('cp-phone').value = c.phone || '';
+          document.getElementById('cp-therapist').value = c.therapist || '최일란 언어재활사';
+          document.getElementById('cp-start-date').value = c.schedule?.startDate || getTodayISO();
+        }
+      } else {
+        const nextNum = String((appState.children || []).length + 1).padStart(3, '0');
+        titleEl.textContent = '+ 새 아동 등록';
+        document.getElementById('cp-reg').value = `${new Date().getFullYear()}-${nextNum}`;
+        document.getElementById('cp-name').value = '';
+        document.getElementById('cp-gender').value = '남';
+        document.getElementById('cp-dob').value = '';
+        document.getElementById('cp-disability').value = '미등록';
+        document.getElementById('cp-severity').value = '미등록';
+        document.getElementById('cp-phone').value = '';
+        document.getElementById('cp-therapist').value = '최일란 언어재활사';
+        document.getElementById('cp-start-date').value = getTodayISO();
+      }
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    function closeChildProfileModal() {
+      const modal = document.getElementById('child-profile-modal');
+      if (modal) {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+      }
+    }
+
+    async function saveChildProfileForm(e) {
+      e.preventDefault();
+      const editId = document.getElementById('edit-child-id').value;
+      const regNumber = document.getElementById('cp-reg').value.trim();
+      const name = document.getElementById('cp-name').value.trim();
+      const gender = document.getElementById('cp-gender').value;
+      const dob = document.getElementById('cp-dob').value;
+      const disabilityType = document.getElementById('cp-disability').value.trim() || '미등록';
+      const severity = document.getElementById('cp-severity').value.trim() || '미등록';
+      const phone = document.getElementById('cp-phone').value.trim();
+      const therapist = document.getElementById('cp-therapist').value.trim() || '최일란 언어재활사';
+      const startDate = document.getElementById('cp-start-date').value || getTodayISO();
+      if (!name || !dob) return;
+
+      const addMonthsISO = (iso, mAdd) => {
+        const [y, m, d] = iso.split('-').map(Number);
+        const dt = new Date(y, m - 1 + mAdd, d);
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      };
+
+      if (editId) {
+        const idx = (appState.children || []).findIndex((c) => c.id === editId);
+        if (idx !== -1) {
+          appState.children[idx] = {
+            ...appState.children[idx],
+            regNumber,
+            name,
+            gender,
+            dob,
+            disabilityType,
+            severity,
+            phone,
+            therapist,
+            schedule: {
+              ...appState.children[idx].schedule,
+              startDate,
+            },
+          };
+        }
+      } else {
+        const newId = 'child-' + Date.now();
+        appState.children.push({
+          id: newId,
+          regNumber,
+          name,
+          gender,
+          dob,
+          disabilityType,
+          severity,
+          phone,
+          therapist,
+          schedule: {
+            startDate,
+            mid1Date: addMonthsISO(startDate, 6),
+            mid2Date: addMonthsISO(startDate, 12),
+            mid3Date: addMonthsISO(startDate, 18),
+            endDate: addMonthsISO(startDate, 24),
+          },
+          initialEval: {
+            evalDate: startDate,
+            ageAtEval: calculateShortAge(dob),
+            evaluator: therapist,
+            selectedTools: ['selsi', 'pragmatics'],
+            selsi: {},
+            pres: {},
+            kmbcdi: {},
+            apac: {},
+            lssc: {},
+            revt: {},
+            kosect: {},
+            tops: {},
+            fey: {},
+            pragmatics: {},
+          },
+          iepGoals: [],
+          evaluations: {},
+          notes: [],
+        });
+        appState.selectedChildId = newId;
+      }
+
+      await saveUnifiedData();
+      updateRegisteredChildrenDatalist();
+      renderChildList();
+      renderWorkspace();
+      closeChildProfileModal();
+      showToast(`${name} 아동 정보가 저장되었습니다.`);
+    }
+
+    function deleteChildConfirm(childId) {
+      const target = (appState.children || []).find((c) => c.id === childId);
+      if (!target) return;
+      openConfirmModal('아동 차트 삭제', `${target.name} 아동의 차트를 삭제하시겠습니까?`, async () => {
+        appState.children = (appState.children || []).filter((c) => c.id !== childId);
+        if (appState.selectedChildId === childId) {
+          appState.selectedChildId = appState.children[0]?.id || null;
+        }
+        await saveUnifiedData();
+        updateRegisteredChildrenDatalist();
+        renderChildList();
+        renderWorkspace();
+        showToast(`${target.name} 아동 차트가 삭제되었습니다.`);
+      });
+    }
+
     function renderWorkspace() {
       const ws = document.getElementById('emr-workspace');
       if (!ws) return;
       const child = getSelectedChild();
       if (!child) {
-        ws.innerHTML = '<div class="p-10 text-center text-xs text-slate-400">좌측 목록에서 아동을 선택해 주세요.</div>';
+        ws.innerHTML = '<div class="p-10 text-center text-xs text-slate-400">좌측 목록에서 아동을 선택하거나 "+ 새 아동 추가" 버튼을 눌러 등록해 주세요.</div>';
         return;
       }
       const tabs = [
@@ -1594,22 +1747,28 @@
       let bodyHtml = '';
       if (appState.activeTab === 'profile') {
         bodyHtml = `
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-            <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-              <div class="font-extrabold text-slate-800 text-sm">아동 인적 및 장애 정보</div>
-              <div><strong>등록번호:</strong> ${escapeHtml(child.regNumber)}</div>
-              <div><strong>생년월일:</strong> ${escapeHtml(child.dob)} (${calculateShortAge(child.dob)})</div>
-              <div><strong>장애유형 / 정도:</strong> ${escapeHtml(child.disabilityType)} / ${escapeHtml(child.severity)}</div>
-              <div><strong>보호자 연락처:</strong> ${escapeHtml(child.phone || '-')}</div>
-              <div><strong>담당 치료사:</strong> ${escapeHtml(child.therapist || '-')}</div>
+          <div class="space-y-3 text-xs">
+            <div class="flex justify-end gap-2">
+              <button type="button" onclick="openChildProfileModal('${child.id}')" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold cursor-pointer">기본정보 수정</button>
+              <button type="button" onclick="deleteChildConfirm('${child.id}')" class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold cursor-pointer">아동 삭제</button>
             </div>
-            <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-              <div class="font-extrabold text-slate-800 text-sm">평가 및 치료 일정</div>
-              <div><strong>치료 개시일:</strong> ${escapeHtml(child.schedule?.startDate || '-')}</div>
-              <div><strong>1차 중간평가:</strong> ${escapeHtml(child.schedule?.mid1Date || '-')}</div>
-              <div><strong>2차 중간평가:</strong> ${escapeHtml(child.schedule?.mid2Date || '-')}</div>
-              <div><strong>3차 중간평가:</strong> ${escapeHtml(child.schedule?.mid3Date || '-')}</div>
-              <div><strong>종결 예정일:</strong> ${escapeHtml(child.schedule?.endDate || '-')}</div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div class="font-extrabold text-slate-800 text-sm">아동 인적 및 장애 정보</div>
+                <div><strong>등록번호:</strong> ${escapeHtml(child.regNumber)}</div>
+                <div><strong>생년월일:</strong> ${escapeHtml(child.dob)} (${calculateShortAge(child.dob)})</div>
+                <div><strong>장애유형 / 정도:</strong> ${escapeHtml(child.disabilityType)} / ${escapeHtml(child.severity)}</div>
+                <div><strong>보호자 연락처:</strong> ${escapeHtml(child.phone || '-')}</div>
+                <div><strong>담당 치료사:</strong> ${escapeHtml(child.therapist || '-')}</div>
+              </div>
+              <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div class="font-extrabold text-slate-800 text-sm">평가 및 치료 일정</div>
+                <div><strong>치료 개시일:</strong> ${escapeHtml(child.schedule?.startDate || '-')}</div>
+                <div><strong>1차 중간평가:</strong> ${escapeHtml(child.schedule?.mid1Date || '-')}</div>
+                <div><strong>2차 중간평가:</strong> ${escapeHtml(child.schedule?.mid2Date || '-')}</div>
+                <div><strong>3차 중간평가:</strong> ${escapeHtml(child.schedule?.mid3Date || '-')}</div>
+                <div><strong>종결 예정일:</strong> ${escapeHtml(child.schedule?.endDate || '-')}</div>
+              </div>
             </div>
           </div>
         `;
@@ -2639,15 +2798,82 @@
     <div class="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-4">
       <aside class="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 h-fit">
         <div class="flex items-center justify-between">
-          <span class="text-xs font-extrabold text-slate-800">등록 아동 명단 (16명)</span>
+          <span id="child-list-count-label" class="text-xs font-extrabold text-slate-800">등록 아동 명단 (16명)</span>
           <button type="button" onclick="openConfirmModal('명단 초기화', '기본 16명 아동 명단으로 되돌리시겠습니까?', async () => { appState.children = buildDefaultChildrenData(); appState.selectedChildId = appState.children[0]?.id || null; await saveUnifiedData(); renderChildList(); renderWorkspace(); })" class="text-[11px] font-bold text-slate-500 hover:text-slate-800 underline cursor-pointer">기본값</button>
         </div>
+        <button type="button" onclick="openChildProfileModal()" class="w-full py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-extrabold shadow-2xs cursor-pointer">+ 새 아동 추가</button>
         <input id="child-search-input" type="text" oninput="renderChildList()" placeholder="이름 또는 등록번호 검색" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs" />
         <div id="child-sidebar-list" class="space-y-1.5 max-h-[540px] overflow-y-auto pr-1"></div>
       </aside>
       <main id="emr-workspace" class="bg-white rounded-2xl border border-slate-200 p-5 min-h-[540px]"></main>
     </div>
   </section>
+
+  <!-- Child Add/Edit Modal -->
+  <div id="child-profile-modal" class="fixed inset-0 z-50 bg-slate-900/60 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+        <h3 id="child-profile-modal-title" class="text-base font-extrabold text-slate-900">+ 새 아동 등록</h3>
+        <button type="button" onclick="closeChildProfileModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <form onsubmit="saveChildProfileForm(event)" class="space-y-3 text-xs">
+        <input type="hidden" id="edit-child-id" />
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">등록번호</label>
+            <input type="text" id="cp-reg" required placeholder="예: 2026-017" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">아동명 *</label>
+            <input type="text" id="cp-name" required placeholder="이름 입력" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">성별</label>
+            <select id="cp-gender" class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white">
+              <option value="남">남</option>
+              <option value="여">여</option>
+            </select>
+          </div>
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">생년월일 *</label>
+            <input type="date" id="cp-dob" required class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">장애유형</label>
+            <input type="text" id="cp-disability" placeholder="예: 자폐성장애, 미등록" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">장애정도</label>
+            <input type="text" id="cp-severity" placeholder="예: 심한 장애, 미등록" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">보호자 연락처</label>
+            <input type="text" id="cp-phone" placeholder="010-0000-0000" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+          <div>
+            <label class="block font-bold text-slate-700 mb-1">치료 개시일</label>
+            <input type="date" id="cp-start-date" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+          </div>
+        </div>
+        <div>
+          <label class="block font-bold text-slate-700 mb-1">담당 치료사</label>
+          <input type="text" id="cp-therapist" value="최일란 언어재활사" class="w-full px-3 py-2 border border-slate-200 rounded-xl" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <button type="button" onclick="closeChildProfileModal()" class="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold cursor-pointer">취소</button>
+          <button type="submit" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold cursor-pointer">저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- Schedule Rule Add/Edit Modal -->
   <div id="schedule-rule-modal" class="fixed inset-0 z-50 bg-slate-900/60 hidden items-center justify-center p-4">
