@@ -73,25 +73,64 @@
 
     function isKoreanHoliday(ds) {
       const holidays = {
+        // 2026년
         '2026-01-01': '신정',
         '2026-02-16': '설날 연휴',
         '2026-02-17': '설날',
         '2026-02-18': '설날 연휴',
         '2026-03-01': '삼일절',
-        '2026-03-02': '대체공휴일',
+        '2026-03-02': '대체공휴일(삼일절)',
         '2026-05-05': '어린이날',
         '2026-05-24': '부처님오신날',
-        '2026-05-25': '대체공휴일',
+        '2026-05-25': '대체공휴일(부처님오신날)',
+        '2026-06-03': '지방선거일',
         '2026-06-06': '현충일',
         '2026-08-15': '광복절',
-        '2026-08-17': '대체공휴일',
+        '2026-08-17': '대체공휴일(광복절)',
         '2026-09-24': '추석 연휴',
         '2026-09-25': '추석',
         '2026-09-26': '추석 연휴',
         '2026-10-03': '개천절',
-        '2026-10-05': '대체공휴일',
+        '2026-10-05': '대체공휴일(개천절)',
         '2026-10-09': '한글날',
         '2026-12-25': '성탄절',
+        // 2027년
+        '2027-01-01': '신정',
+        '2027-02-06': '설날 연휴',
+        '2027-02-07': '설날',
+        '2027-02-08': '설날 연휴',
+        '2027-02-09': '대체공휴일(설날)',
+        '2027-03-01': '삼일절',
+        '2027-05-05': '어린이날',
+        '2027-05-13': '부처님오신날',
+        '2027-06-06': '현충일',
+        '2027-08-15': '광복절',
+        '2027-08-16': '대체공휴일(광복절)',
+        '2027-09-14': '추석 연휴',
+        '2027-09-15': '추석',
+        '2027-09-16': '추석 연휴',
+        '2027-10-03': '개천절',
+        '2027-10-04': '대체공휴일(개천절)',
+        '2027-10-09': '한글날',
+        '2027-10-11': '대체공휴일(한글날)',
+        '2027-12-25': '성탄절',
+        '2027-12-27': '대체공휴일(성탄절)',
+        // 2028년
+        '2028-01-01': '신정',
+        '2028-01-26': '설날 연휴',
+        '2028-01-27': '설날',
+        '2028-01-28': '설날 연휴',
+        '2028-03-01': '삼일절',
+        '2028-05-02': '부처님오신날',
+        '2028-05-05': '어린이날',
+        '2028-06-06': '현충일',
+        '2028-08-15': '광복절',
+        '2028-10-02': '추석 연휴',
+        '2028-10-03': '개천절 · 추석',
+        '2028-10-04': '추석 연휴',
+        '2028-10-05': '대체공휴일(개천절)',
+        '2028-10-09': '한글날',
+        '2028-12-25': '성탄절',
       };
       return holidays[ds] || null;
     }
@@ -291,20 +330,22 @@
               blocksHtml += `<div style="top:${halfTop}px" class="absolute inset-x-0 border-t border-dashed border-slate-100 pointer-events-none"></div>`;
             }
 
-            // 고정 업무 블록
-            (scheduleState.fixedWorks || []).forEach((fw) => {
-              if (Number(fw.dayOfWeek) !== dow) return;
-              const startMins = timeStrToMinutes(fw.startTime || '09:00');
-              const endMins = timeStrToMinutes(fw.endTime || '10:00');
-              const topPx = (startMins - START_HOUR * 60) * PIXELS_PER_MIN;
-              const heightPx = Math.max(24, (endMins - startMins) * PIXELS_PER_MIN);
-              blocksHtml += `
-                <div onclick="openFixedWorkModal('${escapeHtml(fw.id)}')" style="top:${topPx}px; height:${heightPx}px;" class="absolute left-1 right-1 rounded-xl border border-slate-300 bg-slate-100/90 hover:bg-slate-200/90 text-slate-700 px-2 py-1 overflow-hidden cursor-pointer transition">
-                  <div class="text-[11px] font-bold truncate">${escapeHtml(fw.title || '업무')}</div>
-                  <div class="text-[10px] text-slate-500 tabular-nums">${escapeHtml(fw.startTime)} ~ ${escapeHtml(fw.endTime)}</div>
-                </div>
-              `;
-            });
+            // 고정 업무 블록 (공휴일 제외)
+            if (!holiday) {
+              (scheduleState.fixedWorks || []).forEach((fw) => {
+                if (Number(fw.dayOfWeek) !== dow) return;
+                const startMins = timeStrToMinutes(fw.startTime || '09:00');
+                const endMins = timeStrToMinutes(fw.endTime || '10:00');
+                const topPx = (startMins - START_HOUR * 60) * PIXELS_PER_MIN;
+                const heightPx = Math.max(24, (endMins - startMins) * PIXELS_PER_MIN);
+                blocksHtml += `
+                  <div onclick="openFixedWorkModal('${escapeHtml(fw.id)}')" style="top:${topPx}px; height:${heightPx}px;" class="absolute left-1 right-1 rounded-xl border border-slate-300 bg-slate-100/90 hover:bg-slate-200/90 text-slate-700 px-2 py-1 overflow-hidden cursor-pointer transition">
+                    <div class="text-[11px] font-bold truncate">${escapeHtml(fw.title || '업무')}</div>
+                    <div class="text-[10px] text-slate-500 tabular-nums">${escapeHtml(fw.startTime)} ~ ${escapeHtml(fw.endTime)}</div>
+                  </div>
+                `;
+              });
+            }
 
             // 주간 고정 치료수업 블록
             (scheduleState.rules || []).forEach((rule) => {
@@ -391,31 +432,17 @@
               `;
             });
 
-            // 해당 날짜 보강 수업 블록 렌더링
-            (scheduleState.makeups || []).forEach((mk) => {
-              if (mk.date !== ds) return;
-              const startMins = timeStrToMinutes(mk.startTime || '13:00');
-              const durMins = Number(mk.durationMins || 40);
-              const topPx = (startMins - START_HOUR * 60) * PIXELS_PER_MIN;
-              const heightPx = Math.max(26, durMins * PIXELS_PER_MIN);
-              const endTime = minutesToTimeStr(startMins + durMins);
-              blocksHtml += `
-                <div onclick="openChildChartFromSchedule('${escapeHtml(mk.clientName)}', '${ds}', '${escapeHtml(mk.startTime)} - ${endTime}')" style="top: ${topPx}px; height: ${heightPx}px;" class="absolute left-1 right-1 rounded-xl border border-emerald-400 bg-emerald-50/95 hover:bg-emerald-100 text-emerald-950 px-2 py-1 overflow-hidden shadow-2xs cursor-pointer transition">
-                  <div class="flex items-center justify-between gap-1">
-                    <span class="text-xs font-extrabold truncate">[보강] ${escapeHtml(mk.clientName)}</span>
-                    <span class="text-[10px] font-bold px-1.5 rounded bg-emerald-200 text-emerald-900 shrink-0">${durMins}분</span>
-                  </div>
-                  <div class="text-[10px] font-semibold text-emerald-700 tabular-nums">${escapeHtml(mk.startTime)} ~ ${endTime}</div>
-                </div>
-              `;
-            });
-
-            // 해당 날짜 휴가/기관일정 배너 렌더링
+            // 해당 날짜 공휴일/휴가/기관일정 배너 렌더링
             const dayVacations = (scheduleState.vacations || []).filter((v) => v.date === ds);
             const dayEvents = (scheduleState.orgEvents || []).filter((ev) => ev.date === ds);
             let dayBannerHtml = '';
-            if (dayVacations.length > 0 || dayEvents.length > 0) {
+            if (holiday || dayVacations.length > 0 || dayEvents.length > 0) {
               dayBannerHtml = `<div class="relative z-10 p-1 space-y-1 pointer-events-none">
+                ${
+                  holiday
+                    ? `<div class="px-2 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold truncate shadow-2xs">공휴일 휴무: ${escapeHtml(holiday)}</div>`
+                    : ''
+                }
                 ${dayVacations
                   .map(
                     (v) =>
@@ -432,7 +459,7 @@
             }
 
             return `
-              <div data-col-date="${ds}" class="relative border-r border-slate-200/80 last:border-r-0 h-full">
+              <div data-col-date="${ds}" class="relative border-r border-slate-200/80 last:border-r-0 h-full ${holiday ? 'bg-rose-50/35' : ''}">
                 <div class="absolute inset-x-0 bg-amber-50/50 border-y border-amber-200/60 flex items-center justify-center pointer-events-none" style="top: ${lunchTopPx}px; height: ${lunchHeightPx}px;">
                   <span class="text-[10px] font-bold text-amber-600/70 tracking-wider">점심시간 (12:00~13:00)</span>
                 </div>
@@ -3250,7 +3277,7 @@
   </div>
 
   <!-- Confirm Modal -->
-  <div id="confirm-modal" class="fixed inset-0 z-[85] bg-slate-900/65 hidden items-center justify-center p-4">
+  <div id="confirm-modal" class="fixed inset-0 z-[95] bg-slate-900/65 hidden items-center justify-center p-4">
     <div class="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
       <h3 id="confirm-modal-title" class="text-base font-extrabold text-slate-900">확인</h3>
       <p id="confirm-modal-msg" class="text-xs text-slate-600 leading-relaxed">진행하시겠습니까?</p>
