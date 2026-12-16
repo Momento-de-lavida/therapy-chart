@@ -137,6 +137,69 @@
     }
 
     let scheduleState = createDefaultScheduleState();
+    let undoHistoryStack = [];
+
+    function pushUndoSnapshot() {
+      try {
+        undoHistoryStack.push(
+          JSON.stringify({
+            children: appState.children,
+            scheduleState,
+          })
+        );
+        if (undoHistoryStack.length > 25) undoHistoryStack.shift();
+        updateUndoButtonState();
+      } catch (e) {}
+    }
+
+    function updateUndoButtonState() {
+      const btn = document.getElementById('header-undo-btn');
+      if (!btn) return;
+      if (undoHistoryStack.length > 0) {
+        btn.disabled = false;
+        btn.classList.remove('opacity-40', 'cursor-not-allowed');
+        btn.classList.add('hover:bg-amber-100', 'cursor-pointer');
+      } else {
+        btn.disabled = true;
+        btn.classList.add('opacity-40', 'cursor-not-allowed');
+        btn.classList.remove('hover:bg-amber-100', 'cursor-pointer');
+      }
+    }
+
+    async function performUndo() {
+      if (undoHistoryStack.length === 0) return showToast('되돌릴 직전 실행 내역이 없습니다.');
+      try {
+        const snap = JSON.parse(undoHistoryStack.pop());
+        appState.children = Array.isArray(snap.children) ? snap.children : appState.children;
+        scheduleState = normalizeScheduleState(snap.scheduleState);
+        await saveUnifiedData();
+        updateUndoButtonState();
+        updateRegisteredChildrenDatalist();
+        renderChildList();
+        renderWorkspace();
+        renderScheduleAll();
+        showToast('직전 실행을 취소하고 이전 상태로 되돌렸습니다.');
+      } catch (err) {
+        showToast('되돌리기 중 오류가 발생했습니다.');
+      }
+    }
+
+    function isRuleOverlappedByVacation(ds, startMins, endMins) {
+      const dayVacs = (scheduleState.vacations || []).filter((v) => v.date === ds);
+      for (const v of dayVacs) {
+        const t = v.type || '연가';
+        if (v.startTime && v.endTime) {
+          const vStart = timeStrToMinutes(v.startTime);
+          const vEnd = timeStrToMinutes(v.endTime);
+          if (startMins < vEnd && endMins > vStart) return v;
+        } else {
+          if (t === '연가' || t === '병가/공가') return v;
+          if (t === '오전반차' && startMins < 14 * 60 && endMins > 9 * 60) return v;
+          if (t === '오후반차' && startMins < 18 * 60 && endMins > 13 * 60) return v;
+        }
+      }
+      return null;
+    }
 
     function normalizeScheduleState(raw) {
       const base = createDefaultScheduleState();
@@ -148,6 +211,7 @@
       const rules = (Array.isArray(raw.rules) ? raw.rules : base.rules).map((r, idx) => ({
         ...r,
         id: r.id || `rule-legacy-${idx}-${Date.now()}`,
+        excludedDates: Array.isArray(r.excludedDates) ? r.excludedDates : [],
       }));
       return {
         currentWeekMonday: raw.currentWeekMonday || base.currentWeekMonday,
@@ -247,14 +311,25 @@
               if (Number(rule.dayOfWeek) !== dow) return;
               if (rule.startDate && ds < rule.startDate) return;
               if (rule.endDate && ds > rule.endDate) return;
+              if (Array.isArray(rule.excludedDates) && rule.excludedDates.includes(ds)) return;
               const totalMins = Number(rule.customTotalMins || (Number(rule.sessionUnits) === 2 ? 70 : 40));
-              const topPx = (Number(rule.startMinutes) - START_HOUR * 60) * PIXELS_PER_MIN;
+              const ruleStartMins = Number(rule.startMinutes);
+              const ruleEndMins = ruleStartMins + totalMins;
+              const topPx = (ruleStartMins - START_HOUR * 60) * PIXELS_PER_MIN;
               const heightPx = Math.max(28, totalMins * PIXELS_PER_MIN);
-              const startTime = minutesToTimeStr(Number(rule.startMinutes));
-              const endTime = minutesToTimeStr(Number(rule.startMinutes) + totalMins);
-              const absenceRec = (scheduleState.absences || []).find(
+              const startTime = minutesToTimeStr(ruleStartMins);
+              const endTime = minutesToTimeStr(ruleEndMins);
+              const manualAbsenceRec = (scheduleState.absences || []).find(
                 (ab) => ab.date === ds && (ab.ruleId === rule.id || ab.clientName === rule.clientName)
               );
+              const vacOverlap = isRuleOverlappedByVacation(ds, ruleStartMins, ruleEndMins);
+              const absenceRec =
+                manualAbsenceRec ||
+                (vacOverlap
+                  ? {
+                      reason: `치료사 ${vacOverlap.type || '연가'}${vacOverlap.startTime && vacOverlap.endTime ? ` (${vacOverlap.startTime}~${vacOverlap.endTime})` : ''}${vacOverlap.memo ? ` - ${vacOverlap.memo}` : ''}`,
+                    }
+                  : null);
               const isAbsent = Boolean(absenceRec);
               const mutedClass = holiday || isAbsent ? 'opacity-65' : '';
               const cardStyleClass = isAbsent
@@ -297,6 +372,33 @@
               const topPx = (startMins - START_HOUR * 60) * PIXELS_PER_MIN;
               const heightPx = Math.max(26, durMins * PIXELS_PER_MIN);
               const endTime = minutesToTimeStr(startMins + durMins);
+              const mkVacOverlap = isRuleOverlappedByVacation(ds, startMins, startMins + durMins);
+              const mkAbsentClass = mkVacOverlap
+                ? 'border-rose-300 bg-rose-50/95 text-rose-950 opacity-70'
+                : 'border-emerald-400 bg-emerald-50/95 hover:bg-emerald-100 text-emerald-950';
+              blocksHtml += `
+                <div onclick="openChildChartFromSchedule('${escapeHtml(mk.clientName)}', '${ds}', '${escapeHtml(mk.startTime)} - ${endTime}')" style="top: ${topPx}px; height: ${heightPx}px;" class="absolute left-1 right-1 rounded-xl border ${mkAbsentClass} px-2 py-1 overflow-hidden shadow-2xs cursor-pointer transition">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="text-xs font-extrabold truncate ${mkVacOverlap ? 'line-through' : ''}">[보강] ${escapeHtml(mk.clientName)}</span>
+                    ${
+                      mkVacOverlap
+                        ? `<span class="text-[10px] font-extrabold px-1.5 rounded bg-rose-200 text-rose-900 shrink-0">결석</span>`
+                        : `<span class="text-[10px] font-bold px-1.5 rounded bg-emerald-200 text-emerald-900 shrink-0">${durMins}분</span>`
+                    }
+                  </div>
+                  <div class="text-[10px] font-semibold ${mkVacOverlap ? 'text-rose-700' : 'text-emerald-700'} tabular-nums">${escapeHtml(mk.startTime)} ~ ${endTime}</div>
+                </div>
+              `;
+            });
+
+            // 해당 날짜 보강 수업 블록 렌더링
+            (scheduleState.makeups || []).forEach((mk) => {
+              if (mk.date !== ds) return;
+              const startMins = timeStrToMinutes(mk.startTime || '13:00');
+              const durMins = Number(mk.durationMins || 40);
+              const topPx = (startMins - START_HOUR * 60) * PIXELS_PER_MIN;
+              const heightPx = Math.max(26, durMins * PIXELS_PER_MIN);
+              const endTime = minutesToTimeStr(startMins + durMins);
               blocksHtml += `
                 <div onclick="openChildChartFromSchedule('${escapeHtml(mk.clientName)}', '${ds}', '${escapeHtml(mk.startTime)} - ${endTime}')" style="top: ${topPx}px; height: ${heightPx}px;" class="absolute left-1 right-1 rounded-xl border border-emerald-400 bg-emerald-50/95 hover:bg-emerald-100 text-emerald-950 px-2 py-1 overflow-hidden shadow-2xs cursor-pointer transition">
                   <div class="flex items-center justify-between gap-1">
@@ -317,7 +419,7 @@
                 ${dayVacations
                   .map(
                     (v) =>
-                      `<div class="px-2 py-1 rounded-lg bg-rose-100/95 border border-rose-300 text-rose-900 text-[10px] font-extrabold truncate">휴가: ${escapeHtml(v.type || '연가')} (${escapeHtml(v.memo || '')})</div>`
+                      `<div class="px-2 py-1 rounded-lg bg-rose-100/95 border border-rose-300 text-rose-900 text-[10px] font-extrabold truncate">휴가: ${escapeHtml(v.type || '연가')} ${v.startTime && v.endTime ? `(${escapeHtml(v.startTime)}~${escapeHtml(v.endTime)})` : ''} ${escapeHtml(v.memo || '')}</div>`
                   )
                   .join('')}
                 ${dayEvents
@@ -501,21 +603,56 @@
       } else if (activeScheduleSubTab === 'vacations') {
         const vacs = scheduleState.vacations || [];
         const evs = scheduleState.orgEvents || [];
+        const hourOptsStart = [9, 10, 11, 13, 14, 15, 16, 17]
+          .map((h) => {
+            const val = `${String(h).padStart(2, '0')}:00`;
+            return `<option value="${val}">${val}</option>`;
+          })
+          .join('');
+        const hourOptsEnd = [10, 11, 12, 14, 15, 16, 17, 18]
+          .map((h) => {
+            const val = `${String(h).padStart(2, '0')}:00`;
+            return `<option value="${val}" ${h === 18 ? 'selected' : ''}>${val}</option>`;
+          })
+          .join('');
         contentHtml = `
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
             <div class="p-4 rounded-xl bg-slate-50 border border-slate-200/90 space-y-3">
-              <div class="font-extrabold text-slate-800 text-sm">+ 연가 · 휴가 등록</div>
-              <form onsubmit="handleAddVacation(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <input type="date" id="vac-date" value="${getTodayISO()}" required class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
-                <select id="vac-type" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-                  <option value="연가">연가 (종일)</option>
-                  <option value="오전반차">오전반차</option>
-                  <option value="오후반차">오후반차</option>
-                  <option value="병가/공가">병가/공가</option>
-                </select>
+              <div class="font-extrabold text-slate-800 text-sm">+ 연가 · 휴가 등록 (1시간 단위 사용 가능)</div>
+              <form onsubmit="handleAddVacation(event)" class="space-y-2">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label class="block text-[11px] font-bold text-slate-600 mb-1">일자 *</label>
+                    <input type="date" id="vac-date" value="${getTodayISO()}" required class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-bold text-slate-600 mb-1">휴가 구분 *</label>
+                    <select id="vac-type" onchange="handleVacationTypePresetChange(this.value)" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                      <option value="시간차 연가">시간차 연가 (1시간 단위)</option>
+                      <option value="연가">연가 (종일 09:00~18:00)</option>
+                      <option value="오전반차">오전반차 (09:00~14:00)</option>
+                      <option value="오후반차">오후반차 (13:00~18:00)</option>
+                      <option value="병가/공가">병가/공가</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="block text-[11px] font-bold text-slate-600 mb-1">시작 시각 (1시간 단위)</label>
+                    <select id="vac-start-time" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-bold">
+                      ${hourOptsStart}
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-bold text-slate-600 mb-1">종료 시각 (1시간 단위)</label>
+                    <select id="vac-end-time" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-bold">
+                      ${hourOptsEnd}
+                    </select>
+                  </div>
+                </div>
                 <div class="flex gap-1.5">
                   <input type="text" id="vac-memo" placeholder="사유(선택)" class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
-                  <button type="submit" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold shrink-0 cursor-pointer">추가</button>
+                  <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shrink-0 cursor-pointer">휴가 등록</button>
                 </div>
               </form>
               <div class="space-y-1.5">
@@ -523,12 +660,16 @@
                   vacs.length === 0
                     ? '<p class="text-slate-400 py-2">등록된 휴가 내역이 없습니다.</p>'
                     : vacs
-                        .map(
-                          (v) => `<div class="p-2.5 rounded-lg bg-white border border-slate-200 flex items-center justify-between">
-                            <span><strong>${escapeHtml(v.date)}</strong> · <span class="text-rose-700 font-bold">${escapeHtml(v.type)}</span> ${escapeHtml(v.memo || '')}</span>
-                            <button type="button" onclick="deleteVacationItem('${v.id}')" class="text-rose-600 font-bold hover:underline cursor-pointer">삭제</button>
-                          </div>`
-                        )
+                        .map((v) => {
+                          const hoursInfo =
+                            v.startTime && v.endTime
+                              ? ` (${v.startTime}~${v.endTime} · ${Math.max(1, (timeStrToMinutes(v.endTime) - timeStrToMinutes(v.startTime)) / 60)}시간)`
+                              : '';
+                          return `<div class="p-2.5 rounded-lg bg-white border border-slate-200 flex items-center justify-between gap-2">
+                            <span><strong>${escapeHtml(v.date)}</strong> · <span class="text-rose-700 font-bold">${escapeHtml(v.type)}${escapeHtml(hoursInfo)}</span> ${escapeHtml(v.memo || '')}</span>
+                            <button type="button" onclick="deleteVacationItem('${v.id}')" class="text-rose-600 font-bold hover:underline shrink-0 cursor-pointer">삭제</button>
+                          </div>`;
+                        })
                         .join('')
                 }
               </div>
@@ -703,6 +844,7 @@
     }
 
     async function saveMonthlyInstitutionalReport(ym) {
+      pushUndoSnapshot();
       if (!scheduleState.monthlyReports) scheduleState.monthlyReports = {};
       const repYear = ym.slice(0, 4);
       const planKey = `${repYear}-PLAN`;
@@ -750,6 +892,10 @@
           if (Number(r.dayOfWeek) !== dow) return;
           if (r.startDate && ds < r.startDate) return;
           if (r.endDate && ds > r.endDate) return;
+          if (Array.isArray(r.excludedDates) && r.excludedDates.includes(ds)) return;
+          const rStart = Number(r.startMinutes || 0);
+          const rDur = Number(r.customTotalMins || (Number(r.sessionUnits) === 2 ? 70 : 40));
+          if (isRuleOverlappedByVacation(ds, rStart, rStart + rDur)) return;
           if (absenceSet.has(`${ds}::${r.id}`) || absenceSet.has(`${ds}::${r.clientName}`)) return;
           clientSet.add(r.clientName);
           totalSessions += Number(r.sessionUnits || 1);
@@ -758,8 +904,11 @@
 
       (scheduleState.makeups || []).forEach((mk) => {
         if (!(mk.date || '').startsWith(ym)) return;
+        const mStart = timeStrToMinutes(mk.startTime || '13:00');
+        const mDur = Number(mk.durationMins || 40);
+        if (isRuleOverlappedByVacation(mk.date, mStart, mStart + mDur)) return;
         clientSet.add(mk.clientName);
-        totalSessions += Number(mk.durationMins || 40) >= 60 ? 2 : 1;
+        totalSessions += mDur >= 60 ? 2 : 1;
       });
 
       const silEl = document.getElementById('rep-res-sil-speech');
@@ -773,6 +922,7 @@
 
     async function handleAddOvertime(e) {
       e.preventDefault();
+      pushUndoSnapshot();
       const date = document.getElementById('ot-date')?.value;
       const minutes = Number(document.getElementById('ot-minutes')?.value || 0);
       const startTime = document.getElementById('ot-start')?.value || '';
@@ -796,6 +946,7 @@
     }
 
     async function deleteOvertimeItem(id) {
+      pushUndoSnapshot();
       scheduleState.overtimes = (scheduleState.overtimes || []).filter((o) => o.id !== id);
       await saveUnifiedData();
       renderScheduleManagementPanel();
@@ -804,6 +955,7 @@
 
     async function handleAddMakeup(e) {
       e.preventDefault();
+      pushUndoSnapshot();
       const date = document.getElementById('mk-date')?.value;
       const clientName = (document.getElementById('mk-client')?.value || '').trim();
       const startTime = document.getElementById('mk-start')?.value || '13:00';
@@ -826,6 +978,7 @@
     }
 
     async function deleteMakeupItem(id) {
+      pushUndoSnapshot();
       scheduleState.makeups = (scheduleState.makeups || []).filter((m) => m.id !== id);
       await saveUnifiedData();
       renderScheduleAll();
@@ -835,17 +988,49 @@
     async function handleAddVacation(e) {
       e.preventDefault();
       const date = document.getElementById('vac-date')?.value;
-      const type = document.getElementById('vac-type')?.value || '연가';
+      const type = document.getElementById('vac-type')?.value || '시간차 연가';
+      const startTime = document.getElementById('vac-start-time')?.value || '09:00';
+      const endTime = document.getElementById('vac-end-time')?.value || '18:00';
       const memo = (document.getElementById('vac-memo')?.value || '').trim();
       if (!date) return;
+      if (timeStrToMinutes(endTime) <= timeStrToMinutes(startTime)) {
+        return showToast('종료 시각은 시작 시각보다 늦어야 합니다.');
+      }
+      pushUndoSnapshot();
+      const hoursUsed = Math.max(1, (timeStrToMinutes(endTime) - timeStrToMinutes(startTime)) / 60);
       if (!Array.isArray(scheduleState.vacations)) scheduleState.vacations = [];
-      scheduleState.vacations.push({ id: 'vac-' + Date.now(), date, type, memo });
+      scheduleState.vacations.push({
+        id: 'vac-' + Date.now(),
+        date,
+        type,
+        startTime,
+        endTime,
+        hoursUsed,
+        memo,
+      });
       await saveUnifiedData();
       renderScheduleAll();
-      showToast('휴가 일정이 등록되었습니다.');
+      showToast(`${date} ${type} (${startTime}~${endTime}, ${hoursUsed}시간) 등록 완료`);
+    }
+
+    function handleVacationTypePresetChange(val) {
+      const sEl = document.getElementById('vac-start-time');
+      const eEl = document.getElementById('vac-end-time');
+      if (!sEl || !eEl) return;
+      if (val === '연가' || val === '병가/공가') {
+        sEl.value = '09:00';
+        eEl.value = '18:00';
+      } else if (val === '오전반차') {
+        sEl.value = '09:00';
+        eEl.value = '14:00';
+      } else if (val === '오후반차') {
+        sEl.value = '13:00';
+        eEl.value = '18:00';
+      }
     }
 
     async function deleteVacationItem(id) {
+      pushUndoSnapshot();
       scheduleState.vacations = (scheduleState.vacations || []).filter((v) => v.id !== id);
       await saveUnifiedData();
       renderScheduleAll();
@@ -854,6 +1039,7 @@
 
     async function handleAddOrgEvent(e) {
       e.preventDefault();
+      pushUndoSnapshot();
       const date = document.getElementById('ev-date')?.value;
       const title = (document.getElementById('ev-title')?.value || '').trim();
       if (!date || !title) return;
@@ -865,6 +1051,7 @@
     }
 
     async function deleteOrgEventItem(id) {
+      pushUndoSnapshot();
       scheduleState.orgEvents = (scheduleState.orgEvents || []).filter((ev) => ev.id !== id);
       await saveUnifiedData();
       renderScheduleAll();
@@ -1030,6 +1217,7 @@
 
     async function saveScheduleRuleForm(e) {
       e.preventDefault();
+      pushUndoSnapshot();
       const editId = document.getElementById('edit-rule-id').value;
       const targetDateStr = document.getElementById('edit-rule-target-date')?.value || '';
       const clientName = document.getElementById('rule-client-name').value.trim();
@@ -1089,14 +1277,72 @@
       showToast(`${clientName} 일정 및 출결 상태가 저장되었습니다.`);
     }
 
-    async function deleteCurrentScheduleRule() {
+    function deleteCurrentScheduleRule() {
       const editId = document.getElementById('edit-rule-id').value;
+      const targetDateStr = document.getElementById('edit-rule-target-date')?.value || '';
       if (!editId) return;
-      scheduleState.rules = (scheduleState.rules || []).filter((r) => r.id !== editId);
+      const rule = (scheduleState.rules || []).find((r) => r.id === editId);
+      if (!rule) return;
+
+      closeScheduleRuleModal();
+      const modal = document.getElementById('delete-rule-scope-modal');
+      if (!modal) return;
+      document.getElementById('del-scope-rule-id').value = editId;
+      document.getElementById('del-scope-target-date').value = targetDateStr;
+      document.getElementById('del-scope-title').textContent = `${rule.clientName} 치료 일정 삭제 옵션 선택`;
+      const singleBtn = document.getElementById('del-scope-single-btn');
+      const futureBtn = document.getElementById('del-scope-future-btn');
+      if (targetDateStr) {
+        singleBtn.classList.remove('hidden');
+        document.getElementById('del-scope-single-date-lbl').textContent = targetDateStr;
+        document.getElementById('del-scope-future-date-lbl').textContent = `${targetDateStr} 이후 모든 주간 시간표`;
+      } else {
+        singleBtn.classList.add('hidden');
+        document.getElementById('del-scope-future-date-lbl').textContent = '전체 고정 시간표';
+      }
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeDeleteRuleScopeModal() {
+      const modal = document.getElementById('delete-rule-scope-modal');
+      if (modal) {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+      }
+    }
+
+    async function executeDeleteScheduleRule(scope) {
+      const editId = document.getElementById('del-scope-rule-id')?.value;
+      const targetDateStr = document.getElementById('del-scope-target-date')?.value;
+      if (!editId) return;
+      const idx = (scheduleState.rules || []).findIndex((r) => r.id === editId);
+      if (idx === -1) return;
+
+      pushUndoSnapshot();
+      const rule = scheduleState.rules[idx];
+
+      if (scope === 'single' && targetDateStr) {
+        const excluded = Array.isArray(rule.excludedDates) ? [...rule.excludedDates] : [];
+        if (!excluded.includes(targetDateStr)) excluded.push(targetDateStr);
+        scheduleState.rules[idx] = { ...rule, excludedDates: excluded };
+        showToast(`${targetDateStr} 해당 회기만 시간표에서 삭제되었습니다.`);
+      } else {
+        // 해당 날짜 이후 일괄 삭제: 적용 시작일 이전이면 완전 삭제, 이후면 종료일을 하루 전으로 단축
+        if (!targetDateStr || (rule.startDate && targetDateStr <= rule.startDate)) {
+          scheduleState.rules = scheduleState.rules.filter((r) => r.id !== editId);
+        } else {
+          scheduleState.rules[idx] = {
+            ...rule,
+            endDate: addDays(targetDateStr, -1),
+          };
+        }
+        showToast(`${targetDateStr ? targetDateStr + ' 이후 ' : ''}고정 시간표가 일괄 삭제되었습니다.`);
+      }
+
       await saveUnifiedData();
       renderScheduleAll();
-      closeScheduleRuleModal();
-      showToast('고정 수업 일정이 삭제되었습니다.');
+      closeDeleteRuleScopeModal();
     }
 
     // 고정 업무 추가 / 수정 / 삭제 모달
@@ -1141,6 +1387,7 @@
 
     async function saveFixedWorkForm(e) {
       e.preventDefault();
+      pushUndoSnapshot();
       const editId = document.getElementById('edit-fw-id').value;
       const title = document.getElementById('fw-title').value.trim();
       const dayOfWeek = Number(document.getElementById('fw-day-of-week').value || 1);
@@ -1165,6 +1412,7 @@
     async function deleteCurrentFixedWork() {
       const editId = document.getElementById('edit-fw-id').value;
       if (!editId) return;
+      pushUndoSnapshot();
       scheduleState.fixedWorks = (scheduleState.fixedWorks || []).filter((f) => f.id !== editId);
       await saveUnifiedData();
       renderScheduleAll();
@@ -2751,6 +2999,7 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button id="header-undo-btn" type="button" disabled onclick="performUndo()" title="직전 실행 취소" class="px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 font-extrabold opacity-40 cursor-not-allowed transition">되돌리기</button>
         <button type="button" onclick="exportEncryptedBackup()" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold cursor-pointer">통합백업</button>
         <button type="button" onclick="triggerBackupImport()" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold cursor-pointer">백업불러오기</button>
         <button type="button" onclick="openChangePasswordModal()" class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold cursor-pointer">비밀번호 변경</button>
@@ -3008,6 +3257,29 @@
       <div class="flex justify-end gap-2 pt-2">
         <button type="button" onclick="closeConfirmModal()" class="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold cursor-pointer">취소</button>
         <button id="confirm-modal-yes-btn" type="button" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer">확인</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Schedule Rule Scope Modal -->
+  <div id="delete-rule-scope-modal" class="fixed inset-0 z-[80] bg-slate-900/65 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4 text-xs">
+      <input type="hidden" id="del-scope-rule-id" />
+      <input type="hidden" id="del-scope-target-date" />
+      <h3 id="del-scope-title" class="text-base font-extrabold text-slate-900">치료 일정 삭제 옵션 선택</h3>
+      <p class="text-slate-600 leading-relaxed">삭제할 범위를 선택해 주세요. 삭제 후 상단 <strong>[되돌리기]</strong> 버튼으로 복구할 수 있습니다.</p>
+      <div class="space-y-2 pt-1">
+        <button id="del-scope-single-btn" type="button" onclick="executeDeleteScheduleRule('single')" class="w-full text-left px-4 py-3 rounded-xl border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/60 transition cursor-pointer">
+          <div class="font-extrabold text-slate-900">1. 해당 날짜 치료만 삭제</div>
+          <div class="text-[11px] text-slate-500 mt-0.5"><span id="del-scope-single-date-lbl" class="font-bold text-indigo-700"></span> 1회 일정만 제외하고 나머지 주간 일정은 유지합니다.</div>
+        </button>
+        <button id="del-scope-future-btn" type="button" onclick="executeDeleteScheduleRule('future')" class="w-full text-left px-4 py-3 rounded-xl border border-rose-200 bg-rose-50/50 hover:bg-rose-100/70 transition cursor-pointer">
+          <div class="font-extrabold text-rose-800">2. 이후 시간표 일괄 삭제</div>
+          <div class="text-[11px] text-rose-700/90 mt-0.5"><span id="del-scope-future-date-lbl" class="font-bold"></span>에서 해당 고정 수업을 일괄 삭제합니다.</div>
+        </button>
+      </div>
+      <div class="flex justify-end pt-2 border-t border-slate-100">
+        <button type="button" onclick="closeDeleteRuleScopeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold cursor-pointer">취소</button>
       </div>
     </div>
   </div>
